@@ -67,17 +67,18 @@ enqueue, without opening files or taking a global lock.
 
 ### Install
 
-Choose the abi3 wheel that matches the platform from `dist/`:
+Choose the abi3 wheel that matches the platform from
+[GitHub Releases](https://github.com/0xferdv/tracing-logger/releases/tag/v0.1.0):
 
 ```bash
 # Windows x64
-pip install dist/tracing_logger-0.1.0-cp312-abi3-win_amd64.whl
+pip install tracing_logger-0.1.0-cp312-abi3-win_amd64.whl
 
 # Linux x86_64
-pip install dist/tracing_logger-0.1.0-cp312-abi3-manylinux_2_28_x86_64.whl
+pip install tracing_logger-0.1.0-cp312-abi3-manylinux_2_28_x86_64.whl
 
 # Linux aarch64
-pip install dist/tracing_logger-0.1.0-cp312-abi3-manylinux_2_28_aarch64.whl
+pip install tracing_logger-0.1.0-cp312-abi3-manylinux_2_28_aarch64.whl
 ```
 
 ### Minimal example
