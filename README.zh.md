@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT">
   </a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey.svg" alt="Platform">
-  <img src="https://img.shields.io/badge/version-0.1.0-blue.svg" alt="Version 0.1.0">
+  <img src="https://img.shields.io/badge/version-0.1.1-blue.svg" alt="Version 0.1.1">
   <img src="https://img.shields.io/badge/abi3-py312-blue.svg" alt="abi3-py312">
 </p>
 
@@ -58,18 +58,18 @@ tracing-logger 把记录交给有界队列和独立 writer，文件 I/O、轮转
 
 ### 安装
 
-从 [GitHub Releases](https://github.com/0xferdv/tracing-logger/releases/tag/v0.1.0)
+从 [GitHub Releases](https://github.com/0xferdv/tracing-logger/releases/tag/v0.1.1)
 下载对应平台的 abi3 轮子：
 
 ```bash
 # Windows x64
-pip install tracing_logger-0.1.0-cp312-abi3-win_amd64.whl
+pip install tracing_logger-0.1.1-cp312-abi3-win_amd64.whl
 
 # Linux x86_64
-pip install tracing_logger-0.1.0-cp312-abi3-manylinux_2_28_x86_64.whl
+pip install tracing_logger-0.1.1-cp312-abi3-manylinux_2_28_x86_64.whl
 
 # Linux aarch64
-pip install tracing_logger-0.1.0-cp312-abi3-manylinux_2_28_aarch64.whl
+pip install tracing_logger-0.1.1-cp312-abi3-manylinux_2_28_aarch64.whl
 ```
 
 ### 最小示例
