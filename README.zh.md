@@ -554,15 +554,7 @@ python -m pytest python/tests -q
 
 ## 📈 Star History
 
-<p align="center">
-  <a href="https://star-history.com/#0xferdv/tracing-logger&Date">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=0xferdv/tracing-logger&type=Date&theme=dark" />
-      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=0xferdv/tracing-logger&type=Date" />
-      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=0xferdv/tracing-logger&type=Date" />
-    </picture>
-  </a>
-</p>
+[![Star History Chart](https://api.star-history.com/svg?repos=0xferdv/tracing-logger&type=Date)](https://star-history.com/#0xferdv/tracing-logger&Date)
 
 ## 📄 许可证
 
