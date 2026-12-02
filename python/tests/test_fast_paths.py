@@ -1,0 +1,375 @@
+"""Fast-path regressions for the native writer.
+
+覆盖三条优化路径：原生 NullSink、matches_all_levels 快路径、可选的
+write_block 块协议。测试只依赖 tracing_logger 的公共 API.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+# 源码树直接运行：python/ 下的包目录优先于已安装副本.
+_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+if str(_PACKAGE_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PACKAGE_ROOT))
+
+import tracing_logger as tl
+
+
+@pytest.fixture(autouse=True)
+def clean_logging():
+    """每个用例前后重置全局注册表，避免 logger 名/配置串扰."""
+    tl.shutdown(timeout=10)
+    yield
+    tl.shutdown(timeout=10)
+
+
+def _config(tmp_path, name: str, **overrides) -> tl.LoggerConfig:
+    options = {
+        "base_path": tmp_path,
+        "name": name,
+        "files": False,
+        "console": False,
+        "when": None,
+    }
+    options.update(overrides)
+    return tl.LoggerConfig(**options)
+
+
+def test_log_batch_keyword_defaults_to_false(tmp_path):
+    tl.setup_logging(_config(tmp_path, "plain", sinks=(tl.NullSink(),)))
+    log = tl.get_logger("plain")
+
+    log.info("plain")
+    assert log.health()["batching"] is False
+    assert log.flush(timeout=10)
+
+
+def test_null_sink_counts_without_writing(tmp_path):
+    sink = tl.NullSink()
+    tl.setup_logging(
+        _config(
+            tmp_path,
+            "null",
+            sinks=(sink,),
+            producer_batch_size=3,
+        )
+    )
+    log = tl.get_logger("null")
+
+    for text in ("a", "b", "c"):
+        log.info(text, log_batch=True)
+    assert log.flush(timeout=10)
+
+    stats = log.health()["handler_stats"][0]
+    assert stats["kind"] == "NullSink"
+    assert stats["native"] is True
+    assert stats["writes"] == 3
+    assert stats["errors"] == 0
+
+
+def test_matches_all_levels_skips_python_matches(tmp_path):
+    class CountingSink:
+        matches_all_levels = True
+
+        def __init__(self) -> None:
+            self.matches_calls = 0
+            self.lines: list[str] = []
+
+        def matches(self, level_no: int) -> bool:
+            self.matches_calls += 1
+            return True
+
+        def write(self, text: str) -> None:
+            self.lines.append(text)
+
+        def write_many(self, texts: list[str]) -> None:
+            self.lines.extend(texts)
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def discard_after_fork(self) -> None:
+            self.lines.clear()
+
+    sink = CountingSink()
+    tl.setup_logging(
+        _config(
+            tmp_path,
+            "match-fast",
+            sinks=(sink,),
+            producer_batch_size=100,
+        )
+    )
+    log = tl.get_logger("match-fast")
+
+    for index in range(100):
+        log.info("line %d", index, log_batch=True)
+    assert log.flush(timeout=10)
+    assert sink.matches_calls == 0
+    assert len(sink.lines) == 100
+
+
+def test_write_block_receives_one_multiline_block(tmp_path):
+    class BlockSink:
+        matches_all_levels = True
+
+        def __init__(self) -> None:
+            self.blocks: list[tuple[int, str]] = []
+
+        def matches(self, level_no: int) -> bool:
+            return True
+
+        def write(self, text: str) -> None:
+            self.blocks.append((0, text))
+
+        def write_many(self, texts: list[str]) -> None:
+            self.blocks.extend((0, text) for text in texts)
+
+        def write_block(self, level_no: int, block: str) -> None:
+            self.blocks.append((level_no, block))
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def discard_after_fork(self) -> None:
+            self.blocks.clear()
+
+    sink = BlockSink()
+    tl.setup_logging(
+        _config(
+            tmp_path,
+            "block",
+            sinks=(sink,),
+            fmt="%(message)s",
+            producer_batch_size=3,
+        )
+    )
+    log = tl.get_logger("block")
+
+    for text in ("a", "b", "c"):
+        log.info(text, log_batch=True)
+    assert log.flush(timeout=10)
+    assert len(sink.blocks) == 1
+    level_no, block = sink.blocks[0]
+    assert level_no == 20
+    assert block == "a\nb\nc"
+
+
+def test_console_sink_write_block_preserves_lines(tmp_path):
+    class Capture:
+        def __init__(self) -> None:
+            self.parts: list[str] = []
+
+        def write(self, text: str) -> None:
+            self.parts.append(text)
+
+        def flush(self) -> None:
+            pass
+
+    stream = Capture()
+    tl.setup_logging(
+        _config(
+            tmp_path,
+            "console-block",
+            fmt="%(message)s",
+            producer_batch_size=2,
+            sinks=(tl.ConsoleSink(stream=stream, color=False),),
+        )
+    )
+    log = tl.get_logger("console-block")
+
+    log.info("a", log_batch=True)
+    log.info("b", log_batch=True)
+    assert log.flush(timeout=10)
+    assert "".join(stream.parts) == "a\nb\n"
+
+
+def test_log_batch_flushes_every_record(tmp_path):
+    tl.setup_logging(
+        _config(
+            tmp_path,
+            "batching",
+            producer_batch_size=64,
+            sinks=(tl.NullSink(),),
+        )
+    )
+    log = tl.get_logger("batching")
+
+    for index in range(1_000):
+        log.info("line %d", index, log_batch=True)
+    assert log.flush(timeout=10)
+
+    health = log.health()
+    assert health["batching"] is True
+    assert health["emitted"] == 1_000
+    assert health["dropped"] == 0
+    assert health["buffered"] == 0
+    assert health["pending"] == 0
+
+def test_log_batch_per_call_preserves_mixed_order(tmp_path):
+    class Capture:
+        def __init__(self) -> None:
+            self.lines: list[str] = []
+
+        def matches(self, level_no: int) -> bool:
+            return True
+
+        def write(self, text: str) -> None:
+            self.lines.append(text)
+
+        def write_many(self, texts: list[str]) -> None:
+            self.lines.extend(texts)
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def discard_after_fork(self) -> None:
+            self.lines.clear()
+
+    sink = Capture()
+    tl.setup_logging(
+        _config(
+            tmp_path,
+            "mixed",
+            fmt="%(message)s",
+            sinks=(sink,),
+        )
+    )
+    log = tl.get_logger("mixed")
+
+    log.info("a", log_batch=True)
+    log.info("b")
+    log.info("c", log_batch=True)
+    log.info("d")
+    assert log.flush(timeout=10)
+    assert sink.lines == ["a", "b", "c", "d"]
+
+
+def test_log_batch_falls_back_to_direct_under_block_overflow(tmp_path):
+    tl.setup_logging(
+        _config(
+            tmp_path,
+            "block-batch",
+            fmt="%(message)s",
+            overflow="block",
+            sinks=(tl.NullSink(),),
+        )
+    )
+    log = tl.get_logger("block-batch")
+
+    log.info("a", log_batch=True)
+    log.info("b")
+    assert log.flush(timeout=10)
+    assert log.health()["emitted"] == 2
+
+
+def test_log_batch_works_for_async_methods(tmp_path):
+    import asyncio
+
+    tl.setup_logging(
+        _config(
+            tmp_path,
+            "async-batch",
+            fmt="%(message)s",
+            sinks=(tl.NullSink(),),
+        )
+    )
+    log = tl.get_logger("async-batch")
+
+    async def run() -> None:
+        await log.ainfo("a", log_batch=True)
+        await log.ainfo("b", log_batch=True)
+        await log.aflush(timeout=10)
+
+    asyncio.run(run())
+    assert log.health()["emitted"] == 2
+
+
+def test_str_subclass_str_override_is_respected(tmp_path):
+    class Capture:
+        def __init__(self) -> None:
+            self.lines: list[str] = []
+
+        def matches(self, level_no: int) -> bool:
+            return True
+
+        def write(self, text: str) -> None:
+            self.lines.append(text)
+
+        def write_many(self, texts: list[str]) -> None:
+            self.lines.extend(texts)
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def discard_after_fork(self) -> None:
+            self.lines.clear()
+
+    class CustomStr(str):
+        def __str__(self) -> str:
+            return "CUSTOM"
+
+    sink = Capture()
+    tl.setup_logging(
+        _config(
+            tmp_path,
+            "str-subclass",
+            fmt="%(message)s",
+            sinks=(sink,),
+        )
+    )
+    log = tl.get_logger("str-subclass")
+
+    log.info(CustomStr("raw"), log_batch=True)
+    assert log.flush(timeout=10)
+    assert sink.lines == ["CUSTOM"]
+
+
+def test_logging_style_aliases(tmp_path):
+    tl.basicConfig(
+        _config(tmp_path, "alias", sinks=(tl.NullSink(),), fmt="%(message)s")
+    )
+    log = tl.getLogger("alias")
+    log.info("hello %s", "alias")
+    assert log.flush(timeout=10)
+    assert log.health()["emitted"] == 1
+    assert callable(tl.Logger.addHandler)
+    assert callable(tl.Logger.removeHandler)
+
+
+def test_default_config_uses_native_file_sink(tmp_path):
+    cfg = tl.LoggerConfig(base_path=tmp_path, name="native", when=None)
+    tl.setup_logging(cfg)
+    log = tl.getLogger("native")
+    handlers = log.handlers
+    assert all(handler.name != "console" for handler in handlers)
+    file_handler = next(handler for handler in handlers if handler.name == "file")
+    assert file_handler.sink._native is not None
+
+
+def test_for_project_and_production_presets(tmp_path):
+    project = tmp_path / "proj"
+    config = tl.LoggerConfig.for_project("api", project_root=project)
+    assert config.file_path() == project / "output" / "logs" / "api" / "api.log"
+
+    production = tl.LoggerConfig.production("api", project_root=project)
+    assert production.file_path() == project / "output" / "logs" / "api" / "api.log"
+    assert production.json is True
+    assert production.flush_each is False
+    assert production.name_as_folder is True

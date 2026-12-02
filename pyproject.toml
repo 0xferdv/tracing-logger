@@ -1,0 +1,36 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "tracing-logger"
+version = "0.1.0"
+description = "Thread-safe, asynchronous-friendly structured logger with a Rust core"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "0xfe" }]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Operating System :: OS Independent",
+    "Topic :: System :: Logging",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8", "zstandard>=0.22", "lz4>=4"]
+
+[tool.maturin]
+manifest-path = "crates/tracing-logger/Cargo.toml"
+python-source = "python"
+module-name = "tracing_logger._core"
+bindings = "pyo3"
+features = ["python", "compression", "io-uring", "pyo3/extension-module"]
+strip = true
+include = [
+    "python/tracing_logger/py.typed",
+    "python/tracing_logger/_core.pyi",
+]
