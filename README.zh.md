@@ -369,8 +369,8 @@ LoggerConfig(
 ```
 
 JSON 字段包括 `schema/time/level/logger/pid/thread/message`，可选
-`file/line/module_chain/exception`。`json=True` 不能和颜色选项或自定义 `fmt` 同时使用。
-文本模板支持
+`file/line/module_chain/exception/exception_type/exception_message`。`json=True` 不能和颜色选项或自定义 `fmt` 同时使用。
+`time` 与文本 `asctime` 使用同一个本地时区。文本模板支持
 `asctime`、`msecs`、`process`、`thread`、`module_chain`、`lineno`、`levelname`、
 `message` 等字段；未知字段或转换符会在装配时抛出 `ValueError`。
 

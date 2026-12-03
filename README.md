@@ -396,8 +396,9 @@ LoggerConfig(
 ```
 
 JSON fields include `schema/time/level/logger/pid/thread/message`, with optional
-`file/line/module_chain/exception`. `json=True` cannot be combined with color options
-or a custom `fmt`. Text templates support `asctime`, `msecs`, `process`, `thread`, `module_chain`, `lineno`,
+`file/line/module_chain/exception/exception_type/exception_message`. `json=True` cannot be combined with color options
+or a custom `fmt`. `time` uses the same local timezone as the text `asctime` field.
+Text templates support `asctime`, `msecs`, `process`, `thread`, `module_chain`, `lineno`,
 `levelname`, `message`, and other fields. Unknown fields or conversions raise `ValueError`
 during assembly.
 
