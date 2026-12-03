@@ -204,6 +204,10 @@ lock files, and rotated archives stay in that directory. With `proc_split=1/2`, 
 include the process name or pid, for example `billing_2048.log` and
 `billing_2048_error.log`.
 
+With `flush_each=False`, records remain in Python/OS buffers; a process crash or
+`os._exit()` can lose the current batch. Use explicit `flush()`, or enable
+`sync_on_flush` / `sync_each_batch`, when stronger durability is required.
+
 Project layouts can use `for_project` or `production`:
 
 ```python

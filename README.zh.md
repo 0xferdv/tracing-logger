@@ -192,6 +192,10 @@ config.lock_path()        # /var/log/app/billing.log.lock
 归档都在该目录内。`proc_split=1/2` 时，文件名带进程标识或 pid，例如
 `billing_2048.log`、`billing_2048_error.log`。
 
+`flush_each=False` 会把记录留在 Python/OS 缓冲区；进程崩溃或 `os._exit()` 时，当前
+批次可能丢失。需要更强持久性时使用显式 `flush()`，或打开 `sync_on_flush` /
+`sync_each_batch`。
+
 项目级布局可以用 `for_project` 或 `production`：
 
 ```python

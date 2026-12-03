@@ -628,7 +628,7 @@ def build_rotation(config: LoggerConfig) -> Rotation | None:
         return None
     if len(rotations) == 1:
         return rotations[0]
-    return _CompositeRotation(rotations)
+    return _CompositeRotation(rotations, keep=config.keep)
 
 
 class _CompositeRotation(Rotation):
@@ -639,20 +639,29 @@ class _CompositeRotation(Rotation):
     时间触发 → 归档名带时间戳; 大小触发 → 归档名按 `.1/.2` 上移.
     """
 
-    def __init__(self, rotations: list[Rotation]) -> None:
+    def __init__(self, rotations: list[Rotation], *, keep: int | None = None) -> None:
         """保存子策略.
 
         Args:
             rotations (list[Rotation]): 至少一个子策略.
+            keep (int | None): 组合后的总归档配额；不传时取子策略的 keep.
 
         Raises:
-            ValueError: 列表为空.
+            ValueError: 列表为空，或 keep 不是正整数.
         """
         if not rotations:
             raise ValueError(
                 "_CompositeRotation requires at least one child rotation"
             )
+        if keep is None:
+            keep = min(
+                (getattr(item, "keep", 3) for item in rotations),
+                default=3,
+            )
+        if isinstance(keep, bool) or not isinstance(keep, int) or keep <= 0:
+            raise ValueError(f"keep must be a positive integer, got {keep!r}")
         self.rotations = rotations
+        self.keep = keep
         self._triggered: Rotation | None = None
 
     def should_rollover(self, *, size: int, now: float) -> bool:
@@ -697,19 +706,22 @@ class _CompositeRotation(Rotation):
         return trigger.archive_steps(file_path)
 
     def stale(self, file_path: Path, existing: Sequence[Path]) -> list[Path]:
-        """问每个策略各自该删哪些, 取并集.
+        """按组合总配额清理，而不是让每个子策略各保留一份 keep.
 
         Args:
             file_path (Path): 当前日志文件.
             existing (Sequence[Path]): 目录中已有归档.
 
         Returns:
-            list[Path]: 去重后的待删除归档.
+            list[Path]: 待删除归档.
         """
-        stale: list[Path] = []
+        candidates: set[Path] = set(existing)
         for item in self.rotations:
-            stale.extend(item.stale(file_path, existing))
-        return stale
+            legacy_scan = getattr(item, "_legacy_scan", None)
+            if callable(legacy_scan):
+                candidates.update(legacy_scan(file_path))
+        ordered = sorted(candidates, key=SizeRotation._mtime, reverse=True)
+        return ordered[self.keep :]
 
     def shifts_archives(self) -> bool:
         """看这次触发的是时间还是大小策略; 时间触发不需要移动旧归档.

@@ -7,6 +7,7 @@ write_block 块协议。测试只依赖 tracing_logger 的公共 API.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -595,6 +596,74 @@ def test_add_sink_accepts_handler_and_remove_by_name(tmp_path):
     log.info("after-remove")
     assert log.flush(timeout=10)
     assert len(sink.lines) == 1
+
+
+def test_format_failure_raises_to_caller(tmp_path):
+    tl.setup_logging(
+        _config(tmp_path, "bad-format", fmt="%(message)s", sinks=(tl.NullSink(),))
+    )
+    log = tl.get_logger("bad-format")
+    with pytest.raises(TypeError):
+        log.info("missing %s and %s", "one")
+
+
+def test_no_handler_uses_stderr_fallback(tmp_path, capsys):
+    tl.setup_logging(_config(tmp_path, "last-resort", sinks=(tl.NullSink(),)))
+    log = tl.get_logger("last-resort")
+    handler_name = log.health()["handlers"][0]
+    assert log.remove_handler(handler_name)
+    log.info("stderr-fallback")
+    assert log.flush(timeout=10)
+    captured = capsys.readouterr()
+    assert "stderr-fallback" in captured.err
+
+
+def test_json_exception_is_structured_and_time_is_local(tmp_path):
+    config = tl.LoggerConfig(
+        base_path=tmp_path,
+        name="json-structured",
+        when=None,
+        json=True,
+    )
+    tl.setup_logging(config)
+    log = tl.get_logger("json-structured")
+    try:
+        1 / 0
+    except ZeroDivisionError:
+        log.exception("failed")
+    assert log.flush(timeout=10)
+
+    record = json.loads(config.error_file_path().read_text(encoding="utf-8"))
+    assert record["exception_type"] == "ZeroDivisionError"
+    assert record["exception_message"] == "division by zero"
+    assert not record["time"].endswith("Z")
+
+
+def test_composite_rotation_uses_one_total_keep_budget(tmp_path):
+    base = Path(tmp_path) / "composite.log"
+    names = [
+        "composite.log.1",
+        "composite.log.2",
+        "composite.log.3",
+        "composite.log.2026-12-01",
+    ]
+    for offset, name in enumerate(names):
+        path = Path(tmp_path) / name
+        path.write_text(name, encoding="utf-8")
+        os.utime(path, (1_000 + offset, 1_000 + offset))
+
+    rotation = tl.build_rotation(
+        tl.LoggerConfig(
+            base_path=tmp_path,
+            name="composite",
+            when="D",
+            max_bytes=1024,
+            keep=3,
+        )
+    )
+    assert rotation is not None
+    stale = rotation.stale(base, rotation.archives(base))
+    assert [path.name for path in stale] == ["composite.log.1"]
 
 
 def test_for_project_and_production_presets(tmp_path):
