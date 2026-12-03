@@ -227,7 +227,7 @@ ok = shutdown()            # 拒绝新记录 -> 排空 -> flush/close -> 收线�
 - `preload(("api", "worker"))` 在启动阶段一次装配多个 logger。
 - `flush()` 是队列屏障；`shutdown()` 幂等，`atexit` 会自动调用。两者都返回 `bool`。
 - `shutdown()` 之后，`get_logger()` 返回丢弃型门面。恢复时必须显式
-  `setup_logging(...)`。
+  `setup_logging(...)`。通过该门面写入不会抛异常，而是计入 `drop_reasons["shutdown"]`。
 - `dropped()` 返回进程级累计丢弃数；`log.dropped` 和 `health()["dropped"]` 使用同一
   份计数。
 - fork 子进程应重新 `setup_logging`，不要继承父进程的运行时。Windows 没有 fork。
@@ -248,9 +248,9 @@ if log.isEnabledFor(10):             # 拼复杂消息前先判断
 - `msg` 可以是任意对象：先 `str(msg)`，有 `args` 时执行 Python `%` 格式化。
 - `args` 延迟到调用线程的 emit 阶段才格式化，避免提前拼接字符串。
 - `exc_info` 支持 `True`、异常对象、三元组、`False` / `None`。
-- `exception()` 默认附栈，`traceback=False` 时不附栈。`error` / `critical` 在 `except`
-  内的自动补栈由 `auto_exc_info` 控制。
-- 格式化失败不会向业务抛异常：计入 `dropped()` 的 `format` 原因，并告警一次。
+- `exception()` 默认附栈，`traceback=False` 只去掉栈帧、保留异常类型和消息。
+  `error` / `critical` 在 `except` 内的自动补栈由 `auto_exc_info` 控制。
+- `%` 参数不匹配等格式化错误会抛回调用方，不再静默丢弃记录。
 
 默认行格式：
 

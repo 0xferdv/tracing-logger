@@ -241,7 +241,8 @@ ok = shutdown()            # reject new records -> drain -> flush/close -> join 
 - `flush()` is a queue barrier. `shutdown()` is idempotent, and `atexit` calls it
   automatically. Both return `bool`.
 - After `shutdown()`, `get_logger()` returns a dropping facade. Call `setup_logging(...)`
-  explicitly to restore logging.
+  explicitly to restore logging. Writes through that facade do not raise; they increment
+  `drop_reasons["shutdown"]`.
 - `dropped()` returns the process-wide drop count. `log.dropped` and
   `health()["dropped"]` use the same counter.
 - After fork, call `setup_logging` in the child. Do not reuse the parent runtime. Windows
@@ -264,10 +265,10 @@ if log.isEnabledFor(10):             # check before building expensive messages
   if `args` are present.
 - `args` are formatted at emit time on the caller thread, so strings are not built early.
 - `exc_info` accepts `True`, an exception object, a tuple, `False`, or `None`.
-- `exception()` attaches a traceback by default; `traceback=False` disables it. Auto
-  traceback for `error` / `critical` inside `except` is controlled by `auto_exc_info`.
-- Formatting failures never propagate to application code. They are counted under the
-  `format` drop reason and reported once.
+- `exception()` attaches a traceback by default; `traceback=False` keeps the exception
+  type and message but omits stack frames. Auto traceback for `error` / `critical` inside
+  `except` is controlled by `auto_exc_info`.
+- `%` formatting failures propagate to the caller instead of silently dropping the record.
 
 Default line format:
 

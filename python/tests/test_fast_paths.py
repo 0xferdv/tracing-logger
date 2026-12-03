@@ -691,6 +691,40 @@ def test_basic_config_is_noop_after_setup(tmp_path):
     assert tl.get_logger("basic").health()["level"] == "INFO"
 
 
+def test_byte_budget_uses_oversize_drop_reason(tmp_path):
+    tl.setup_logging(
+        _config(
+            tmp_path,
+            "byte-budget",
+            sinks=(tl.NullSink(),),
+            queue_size=1000,
+            max_queued_bytes=10,
+        )
+    )
+    log = tl.get_logger("byte-budget")
+    log.info("this record is larger than ten bytes")
+    assert log.flush(timeout=10)
+    reasons = log.health()["drop_reasons"]
+    assert reasons["oversize"] == 1
+    assert reasons["overload"] == 0
+
+
+def test_console_sink_ignores_empty_block():
+    class Capture:
+        def __init__(self) -> None:
+            self.parts: list[str] = []
+
+        def write(self, text: str) -> None:
+            self.parts.append(text)
+
+        def flush(self) -> None:
+            pass
+
+    stream = Capture()
+    tl.ConsoleSink(stream=stream, color=False).write_block(20, "")
+    assert stream.parts == []
+
+
 def test_for_project_and_production_presets(tmp_path):
     project = tmp_path / "proj"
     config = tl.LoggerConfig.for_project("api", project_root=project)
