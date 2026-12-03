@@ -25,6 +25,7 @@ import logging
 import os
 import threading
 import time
+import weakref
 from collections.abc import Iterable
 from typing import Any, Final, NamedTuple
 
@@ -52,7 +53,10 @@ _LOCK = threading.RLock()
 _LIFECYCLE_LOCK = threading.RLock()
 
 # 每个名字的首次初始化锁; 已初始化 logger 的读取不碰它.
-_BUILD_LOCKS: Final[dict[str, threading.RLock]] = {}
+# 弱引用避免动态 logger 名永久累积锁对象；等待/持锁线程本身持有强引用.
+_BUILD_LOCKS: Final[weakref.WeakValueDictionary[str, threading.RLock]] = (
+    weakref.WeakValueDictionary()
+)
 
 # 初始化计数与生命周期切换条件变量.
 _BUILD_COND = threading.Condition(_LOCK)
@@ -197,6 +201,9 @@ def basicConfig(
         value is not None for value in (level, format, datefmt, stream)
     ):
         raise TypeError("basicConfig() cannot combine config with level/format/datefmt/stream")
+    if not force and _DEFAULT_CONFIG is not None:
+        # 对齐 stdlib：已经配置过时 basicConfig 是 no-op，不抛异常.
+        return
     if config is None:
         base = _DEFAULT_CONFIG or LoggerConfig()
         changes: dict[str, Any] = {}
@@ -236,7 +243,9 @@ def get_logger(name: str | None = None, config: LoggerConfig | None = None, **ov
     """
     if config is not None and overrides:
         raise TypeError("get_logger() cannot take both config and overrides")
-    resolved = name or _default_name()
+    if name is not None and not name:
+        raise ValueError("logger name must not be empty")
+    resolved = _default_name() if name is None else name
     # 高频路径: 已初始化的名字直接返回. 这里不调用 Rust 的 writer 检查，
     # 避免每次取 logger 都跨一次 FFI；真正需要建房时才检查 writer.
     entry = _REGISTRY.get(resolved)
@@ -585,7 +594,9 @@ def get_handlers(
     Returns:
         tuple[Handler, ...]: 匹配的 handler 快照; logger 不存在时为空元组.
     """
-    resolved = name or _default_name()
+    if name is not None and not name:
+        raise ValueError("logger name must not be empty")
+    resolved = _default_name() if name is None else name
     with _LOCK:
         entry = _REGISTRY.get(resolved)
     if entry is None:

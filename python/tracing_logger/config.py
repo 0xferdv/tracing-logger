@@ -596,6 +596,10 @@ class LoggerConfig:
             TypeError: `changes` 里有未知字段.
             ValueError: 覆盖后的字段非法.
         """
+        unknown = sorted(set(changes) - set(self.__dataclass_fields__))
+        if unknown:
+            names = ", ".join(repr(name) for name in unknown)
+            raise TypeError(f"override() got unexpected keyword argument(s): {names}")
         return replace(self, **changes)
 
     def log_dir(self) -> Path:
@@ -762,7 +766,7 @@ def _resolve_name(name: str | None, default: str) -> str:
         raise ValueError(
             f"logger name must be a string, got {type(name).__name__}"
         )
-    return name or default
+    return name
 
 
 def _validate_component(value: str, what: str) -> None:

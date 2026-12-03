@@ -666,6 +666,31 @@ def test_composite_rotation_uses_one_total_keep_budget(tmp_path):
     assert [path.name for path in stale] == ["composite.log.1"]
 
 
+def test_empty_logger_name_is_rejected(tmp_path):
+    tl.setup_logging(_config(tmp_path, "empty-name", sinks=(tl.NullSink(),)))
+    with pytest.raises(ValueError, match="must not be empty"):
+        tl.get_logger("")
+
+
+def test_time_rotation_boundary_is_strictly_in_the_future():
+    from datetime import datetime, time as datetime_time
+
+    rotation = tl.TimeRotation("MIDNIGHT", at_time=datetime_time(0, 0, 0))
+    boundary = datetime(2026, 12, 3, 0, 0, 0).timestamp()
+    assert rotation.compute_rollover(boundary) > boundary
+
+
+def test_override_rejects_unknown_field():
+    with pytest.raises(TypeError, match="override"):
+        tl.LoggerConfig(name="x").override(does_not_exist=1)
+
+
+def test_basic_config_is_noop_after_setup(tmp_path):
+    tl.setup_logging(_config(tmp_path, "basic", sinks=(tl.NullSink(),), level="INFO"))
+    tl.basicConfig(level="DEBUG")
+    assert tl.get_logger("basic").health()["level"] == "INFO"
+
+
 def test_for_project_and_production_presets(tmp_path):
     project = tmp_path / "proj"
     config = tl.LoggerConfig.for_project("api", project_root=project)

@@ -539,8 +539,9 @@ class TimeRotation(Rotation):
         target_seconds = (at_time.hour * 60 + at_time.minute) * 60 + at_time.second
         now_seconds = (current_hour * 60 + current_minute) * 60 + current_second
         remaining = target_seconds - now_seconds
-        if remaining < 0:
-            # 今天的触发时刻已经过去了(例如 at_time=13:45 而现在 14:15), 顺延到明天.
+        if remaining <= 0:
+            # 今天的目标时刻已经到达或过去(例如 at_time=00:00 而现在正好 00:00),
+            # 下一个边界必须是严格未来，避免边界瞬间重复触发轮转.
             remaining += 86_400
             current_day = (current_day + 1) % 7
         result = current + remaining

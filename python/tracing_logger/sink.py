@@ -207,7 +207,10 @@ def _native_spec(rotation: Rotation | None) -> dict[str, object] | None:
                 return None
             if size_rotation is not None and size_rotation is not time_rotation:
                 base["max_bytes"] = size_rotation.max_bytes
-                base["keep"] = size_rotation.keep
+                base["keep"] = min(
+                    time_rotation.keep if time_rotation is not None else size_rotation.keep,
+                    size_rotation.keep,
+                )
             return base
     return None
 
@@ -594,7 +597,10 @@ class _PythonFileSink:
         if self._stream is not None:
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        stat = self.path.stat() if self.path.exists() else None
+        try:
+            stat = self.path.stat()
+        except FileNotFoundError:
+            stat = None
         self._size = stat.st_size if stat is not None else 0
         if stat is not None and self.rotation is not None:
             try:
@@ -872,6 +878,8 @@ class ConsoleSink:
             None: 无返回值.
         """
         del level_no  # 级别已在 logger 侧过滤；着色由行内级别标签决定.
+        if not block:
+            return
         if self._color:
             self.write_many(block.splitlines())
             return
