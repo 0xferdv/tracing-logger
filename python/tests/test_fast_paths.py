@@ -556,6 +556,47 @@ def test_get_service_logger_keeps_service_layout_after_setup(tmp_path):
     assert (tmp_path / "svc" / "svc.log").exists()
 
 
+def test_add_sink_accepts_handler_and_remove_by_name(tmp_path):
+    class Capture:
+        matches_all_levels = True
+
+        def __init__(self) -> None:
+            self.lines: list[str] = []
+
+        def matches(self, level_no: int) -> bool:
+            return True
+
+        def write(self, text: str) -> None:
+            self.lines.append(text)
+
+        def write_many(self, texts: list[str]) -> None:
+            self.lines.extend(texts)
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def discard_after_fork(self) -> None:
+            self.lines.clear()
+
+    tl.setup_logging(_config(tmp_path, "handler-api", sinks=(tl.NullSink(),)))
+    log = tl.get_logger("handler-api")
+    sink = Capture()
+    handler = tl.Handler("named", sink)
+
+    assert log.add_sink(handler)
+    log.info("before-remove")
+    assert log.flush(timeout=10)
+    assert len(sink.lines) == 1
+
+    assert log.remove_handler("named")
+    log.info("after-remove")
+    assert log.flush(timeout=10)
+    assert len(sink.lines) == 1
+
+
 def test_for_project_and_production_presets(tmp_path):
     project = tmp_path / "proj"
     config = tl.LoggerConfig.for_project("api", project_root=project)
