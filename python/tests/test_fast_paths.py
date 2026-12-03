@@ -518,6 +518,30 @@ def test_preload_validates_all_names_before_building(tmp_path):
     assert all(log.name != "valid-name" for log in tl.loggers())
 
 
+def test_encoding_errors_can_preserve_unencodable_text(tmp_path):
+    config = tl.LoggerConfig(
+        base_path=tmp_path,
+        name="ascii-safe",
+        when=None,
+        encoding="ascii",
+        encoding_errors="backslashreplace",
+        fmt="%(message)s",
+    )
+    tl.setup_logging(config)
+    log = tl.get_logger("ascii-safe")
+    log.info("中文")
+    assert log.flush(timeout=10)
+
+    text = config.file_path().read_text(encoding="ascii")
+    assert "\\u4e2d" in text
+    assert "??" not in text
+
+
+def test_json_rejects_custom_fmt(tmp_path):
+    with pytest.raises(ValueError, match="fmt is ignored"):
+        tl.LoggerConfig(json=True, fmt="%(message)s custom")
+
+
 def test_for_project_and_production_presets(tmp_path):
     project = tmp_path / "proj"
     config = tl.LoggerConfig.for_project("api", project_root=project)

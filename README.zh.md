@@ -161,11 +161,13 @@ log.log(30, "warning by number")
 | `name_as_folder` | `False` | logger 名作为独立子目录；`for_service()` 默认开启 |
 | `level` | `"INFO"` | 级别名或数值 |
 | `fmt` / `date_fmt` | `DEFAULT_FORMAT` / `"%Y-%m-%d %H:%M:%S"` | 行模板与时间格式 |
+| `encoding` / `encoding_errors` | `"utf-8"` / `"replace"` | 文件编码与不可编码字符策略 |
 | `console` / `files` | `False` / `True` | 输出 stderr / 创建日志文件 |
 | `queue_size` / `max_queued_bytes` | `65_536` / `None` | 条数与估算字节双预算 |
 | `overflow` / `rate_limit` | `"drop"` / `None` | 丢新或背压；每秒入队上限 |
 | `flush_each` / `file_buffer_size` | `True` / `64 KiB` | 每批 flush 与文件缓冲 |
 | `sync_on_flush` / `sync_each_batch` | `False` / `False` | 显式 flush fsync / 每批 fsync |
+| `encoding` / `encoding_errors` | `"utf-8"` / `"replace"` | 文件编码与不可编码字符策略 |
 | `when` / `interval` / `keep` | `"D"` / `1` / `3` | 时间轮转与归档保留份数 |
 | `max_bytes` | `None` | 单文件大小上限 |
 | `compression` | `None` | `"gzip"` / `"zstd"` / `"lz4"` |
@@ -358,12 +360,13 @@ LoggerConfig(
 LoggerConfig(
     base_path="logs",
     name="api",
-    json=True,   # 单行 JSON Lines；fmt 被忽略
+    json=True,   # 单行 JSON Lines；自定义 fmt 会被拒绝
 )
 ```
 
 JSON 字段包括 `schema/time/level/logger/pid/thread/message`，可选
-`file/line/module_chain/exception`。`json=True` 不能和颜色选项同时使用。文本模板支持
+`file/line/module_chain/exception`。`json=True` 不能和颜色选项或自定义 `fmt` 同时使用。
+文本模板支持
 `asctime`、`msecs`、`process`、`thread`、`module_chain`、`lineno`、`levelname`、
 `message` 等字段；未知字段或转换符会在装配时抛出 `ValueError`。
 

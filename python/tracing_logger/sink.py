@@ -221,6 +221,7 @@ class _PythonFileSink:
         *,
         rotation: Rotation | None,
         encoding: str,
+        encoding_errors: str = "replace",
         min_level: int | None,
         max_level: int | None,
         flush_each: bool,
@@ -234,6 +235,7 @@ class _PythonFileSink:
         self.path = path
         self.rotation = rotation
         self.encoding = encoding
+        self.encoding_errors = encoding_errors
         self.min_level = min_level
         self.max_level = max_level
         self.flush_each = flush_each
@@ -610,7 +612,7 @@ class _PythonFileSink:
             fd,
             "a",
             encoding=self.encoding,
-            errors="replace",
+            errors=self.encoding_errors,
             buffering=self.buffer_size,
         )
         if os.name == "posix":
@@ -643,6 +645,7 @@ class FileSink:
         *,
         rotation: Rotation | None = None,
         encoding: str = "utf-8",
+        encoding_errors: str = "replace",
         min_level: int | None = None,
         max_level: int | None = None,
         flush_each: bool = True,
@@ -657,6 +660,7 @@ class FileSink:
         self.path = Path(path)
         self.rotation = rotation
         self.encoding = encoding
+        self.encoding_errors = encoding_errors
         self.min_level = min_level
         self.max_level = max_level
         self.flush_each = flush_each
@@ -697,6 +701,7 @@ class FileSink:
                 self.path,
                 rotation=rotation,
                 encoding=encoding,
+                encoding_errors=encoding_errors,
                 min_level=min_level,
                 max_level=max_level,
                 flush_each=flush_each,

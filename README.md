@@ -178,6 +178,7 @@ Common fields:
 | `overflow` / `rate_limit` | `"drop"` / `None` | Drop or backpressure; per-second limit |
 | `flush_each` / `file_buffer_size` | `True` / `64 KiB` | Flush per batch and file buffer size |
 | `sync_on_flush` / `sync_each_batch` | `False` / `False` | fsync on explicit flush / on every batch |
+| `encoding` / `encoding_errors` | `"utf-8"` / `"replace"` | File encoding and unencodable-character policy |
 | `when` / `interval` / `keep` | `"D"` / `1` / `3` | Time rotation and archive retention |
 | `max_bytes` | `None` | Per-file size limit |
 | `compression` | `None` | `"gzip"` / `"zstd"` / `"lz4"` |
@@ -386,13 +387,13 @@ LoggerConfig(
 LoggerConfig(
     base_path="logs",
     name="api",
-    json=True,   # JSON Lines; fmt is ignored
+    json=True,   # JSON Lines; custom fmt is rejected
 )
 ```
 
 JSON fields include `schema/time/level/logger/pid/thread/message`, with optional
-`file/line/module_chain/exception`. `json=True` cannot be combined with color options.
-Text templates support `asctime`, `msecs`, `process`, `thread`, `module_chain`, `lineno`,
+`file/line/module_chain/exception`. `json=True` cannot be combined with color options
+or a custom `fmt`. Text templates support `asctime`, `msecs`, `process`, `thread`, `module_chain`, `lineno`,
 `levelname`, `message`, and other fields. Unknown fields or conversions raise `ValueError`
 during assembly.
 

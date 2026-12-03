@@ -180,6 +180,7 @@ class LoggerConfig:
     sync_each_batch: bool = False
     follow_symlinks: bool = False
     json: bool = False
+    encoding_errors: str = "replace"
 
     def __post_init__(self) -> None:
         """校验并归一化; 任何非法取值都在这里抛 `ValueError`."""
@@ -269,6 +270,10 @@ class LoggerConfig:
                 "color/file_color cannot be enabled when json=True; "
                 "ANSI escapes break JSON Lines"
             )
+        if self.json and self.fmt != DEFAULT_FORMAT:
+            raise ValueError(
+                "fmt is ignored when json=True; remove the custom fmt or disable JSON"
+            )
         compression = self.compression
         if compression is not None:
             compression = str(compression).strip().lower()
@@ -318,6 +323,12 @@ class LoggerConfig:
             codecs.lookup(self.encoding)
         except LookupError:
             raise ValueError(f"unknown encoding: {self.encoding!r}") from None
+        try:
+            codecs.lookup_error(self.encoding_errors)
+        except LookupError:
+            raise ValueError(
+                f"unknown encoding_errors handler: {self.encoding_errors!r}"
+            ) from None
         if not isinstance(self.sinks, tuple):
             raise ValueError("sinks must be a tuple")
         sink_ids: set[int] = set()
