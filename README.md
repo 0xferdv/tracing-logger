@@ -176,6 +176,10 @@ Common fields:
 | `console` / `files` | `False` / `True` | Write to stderr / create log files |
 | `queue_size` / `max_queued_bytes` | `65_536` / `None` | Record and estimated-byte budgets |
 | `overflow` / `rate_limit` | `"drop"` / `None` | Drop or backpressure; per-second limit |
+
+`overflow="drop"` is the default: records are dropped when the queue is full, and the
+drop is visible through `dropped` / `drop_reasons`. Use `overflow="block"` or the
+`durable()` preset for audit or reconciliation logs.
 | `flush_each` / `file_buffer_size` | `True` / `64 KiB` | Flush per batch and file buffer size |
 | `sync_on_flush` / `sync_each_batch` | `False` / `False` | fsync on explicit flush / on every batch |
 | `encoding` / `encoding_errors` | `"utf-8"` / `"replace"` | File encoding and unencodable-character policy |
@@ -309,6 +313,9 @@ log.flush()
   drained before the direct call so ordering is preserved.
 - Batching supports `overflow="drop"` only. Direct calls are required for strict
   backpressure.
+- Batching keeps records in a thread-local buffer. A hard process exit (`os._exit`,
+  `SIGKILL`, crash) can lose the unflushed buffer; call `flush()` or use direct calls when
+  every record must survive a crash.
 
 For counting only, use `NullSink`:
 

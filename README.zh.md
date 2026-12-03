@@ -165,6 +165,9 @@ log.log(30, "warning by number")
 | `console` / `files` | `False` / `True` | 输出 stderr / 创建日志文件 |
 | `queue_size` / `max_queued_bytes` | `65_536` / `None` | 条数与估算字节双预算 |
 | `overflow` / `rate_limit` | `"drop"` / `None` | 丢新或背压；每秒入队上限 |
+
+`overflow="drop"` 是默认值：队列满时丢弃记录，可通过 `dropped` / `drop_reasons`
+观察。审计或对账日志请使用 `overflow="block"` 或 `durable()` 预设。
 | `flush_each` / `file_buffer_size` | `True` / `64 KiB` | 每批 flush 与文件缓冲 |
 | `sync_on_flush` / `sync_each_batch` | `False` / `False` | 显式 flush fsync / 每批 fsync |
 | `encoding` / `encoding_errors` | `"utf-8"` / `"replace"` | 文件编码与不可编码字符策略 |
@@ -288,6 +291,8 @@ log.flush()
 - writer 内部合并窗口为 4096 条 / 4 MiB，减少 channel、锁和系统调用次数。
 - 入队阶段释放 GIL。同一线程混用直投时，直投前会先排空该线程缓冲，保持顺序。
 - 只支持 `overflow="drop"`。需要严格背压时，不要开启生产者批量。
+- 批量记录先放在线程本地缓冲；`os._exit`、`SIGKILL` 或崩溃可能丢失未刷新的缓冲。
+  一条都不能丢时使用 `flush()` 或直投路径。
 
 只需要计数、不需要输出时，用 `NullSink`：
 
