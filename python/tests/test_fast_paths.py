@@ -6,6 +6,7 @@ write_block 块协议。测试只依赖 tracing_logger 的公共 API.
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -194,6 +195,47 @@ def test_console_sink_write_block_preserves_lines(tmp_path):
     assert "".join(stream.parts) == "a\nb\n"
 
 
+def test_console_sink_write_many_without_color():
+    class Capture:
+        def __init__(self) -> None:
+            self.parts: list[str] = []
+
+        def write(self, text: str) -> None:
+            self.parts.append(text)
+
+        def flush(self) -> None:
+            pass
+
+    stream = Capture()
+    sink = tl.ConsoleSink(stream=stream, color=False)
+    sink.write_many(["a", "b"])
+    assert "".join(stream.parts) == "a\nb\n"
+
+
+def test_python_fallback_size_rotation_repeats(tmp_path):
+    config = tl.LoggerConfig(
+        base_path=tmp_path,
+        name="fallback-roll",
+        when=None,
+        max_bytes=500,
+        keep=3,
+        file_color=True,
+        flush_each=False,
+        fmt="%(message)s",
+    )
+    tl.setup_logging(config)
+    log = tl.get_logger("fallback-roll")
+
+    for index in range(100):
+        log.info("line %04d %s", index, "z" * 40)
+    assert log.flush(timeout=10)
+
+    health = log.health()
+    assert health["rollovers"] >= 2
+    assert config.file_path().stat().st_size < 1000
+    assert len(list(tmp_path.glob("fallback-roll.log.*"))) >= 2
+
+
 def test_log_batch_flushes_every_record(tmp_path):
     tl.setup_logging(
         _config(
@@ -361,6 +403,119 @@ def test_default_config_uses_native_file_sink(tmp_path):
     assert all(handler.name != "console" for handler in handlers)
     file_handler = next(handler for handler in handlers if handler.name == "file")
     assert file_handler.sink._native is not None
+
+
+def test_prometheus_exports_peak_queue_records(tmp_path):
+    tl.setup_logging(_config(tmp_path, "metrics", sinks=(tl.NullSink(),)))
+    log = tl.get_logger("metrics")
+    log.info("one")
+    assert log.flush(timeout=10)
+
+    text = tl.prometheus()
+    assert 'tracing_logger_peak_queued_records{logger="metrics"}' in text
+
+
+def test_catch_handler_preserves_original_exception_as_cause():
+    @tl.catch(log=object(), handler=lambda exc, log: (_ for _ in ()).throw(RuntimeError("handler failed")))
+    def fail():
+        raise ValueError("original")
+
+    with pytest.raises(RuntimeError) as caught:
+        fail()
+    assert isinstance(caught.value.__cause__, ValueError)
+
+
+def test_get_handler_accepts_kind_name(tmp_path):
+    tl.setup_logging(_config(tmp_path, "lookup", sinks=(tl.NullSink(),)))
+    tl.get_logger("lookup")
+    handler = tl.get_handler("lookup", kind="NullSink")
+    assert handler is not None
+    assert handler.kind == "NullSink"
+
+
+def test_date_fmt_microseconds_does_not_drop(tmp_path):
+    config = tl.LoggerConfig(
+        base_path=tmp_path,
+        name="microseconds",
+        when=None,
+        fmt="%(asctime)s %(message)s",
+        date_fmt="%Y-%m-%d %H:%M:%S.%f",
+    )
+    tl.setup_logging(config)
+    log = tl.get_logger("microseconds")
+    log.info("timestamped")
+    assert log.flush(timeout=10)
+    assert log.health()["dropped"] == 0
+    assert "timestamped" in config.file_path().read_text(encoding="utf-8")
+
+
+def test_invalid_date_fmt_is_rejected_at_configuration():
+    with pytest.raises(ValueError, match="date_fmt"):
+        tl.LoggerConfig(date_fmt="%Q-invalid")
+
+
+def test_traceback_false_keeps_exception_type_and_message(tmp_path):
+    config = tl.LoggerConfig(
+        base_path=tmp_path,
+        name="no-stack",
+        when=None,
+        traceback=False,
+        fmt="%(message)s",
+    )
+    tl.setup_logging(config)
+    log = tl.get_logger("no-stack")
+    try:
+        1 / 0
+    except ZeroDivisionError:
+        log.exception("failed")
+    assert log.flush(timeout=10)
+
+    text = config.error_file_path().read_text(encoding="utf-8")
+    assert "ZeroDivisionError" in text
+    assert "Traceback (most recent call last)" not in text
+
+
+def test_json_traceback_false_keeps_exception_type_and_message(tmp_path):
+    config = tl.LoggerConfig(
+        base_path=tmp_path,
+        name="json-no-stack",
+        when=None,
+        json=True,
+        traceback=False,
+    )
+    tl.setup_logging(config)
+    log = tl.get_logger("json-no-stack")
+    try:
+        1 / 0
+    except ZeroDivisionError:
+        log.exception("failed")
+    assert log.flush(timeout=10)
+
+    record = json.loads(config.error_file_path().read_text(encoding="utf-8"))
+    assert record["exception"] == "ZeroDivisionError: division by zero"
+
+
+def test_size_rotation_cleans_legacy_archives_first(tmp_path):
+    rotation = tl.SizeRotation(max_bytes=1024, keep=3)
+    for suffix in (".1", ".2", ".3", ".1.1", ".2.1"):
+        (tmp_path / f"legacy.log{suffix}").write_text(suffix, encoding="utf-8")
+
+    archives = rotation.archives(tmp_path / "legacy.log")
+    stale = rotation.stale(tmp_path / "legacy.log", archives)
+    assert {path.name for path in stale} == {"legacy.log.1.1", "legacy.log.2.1"}
+
+
+def test_preload_validates_all_names_before_building(tmp_path):
+    config = tl.LoggerConfig(
+        base_path=tmp_path,
+        name="preload",
+        files=False,
+        when=None,
+        sinks=(tl.NullSink(),),
+    )
+    with pytest.raises(ValueError):
+        tl.preload(("valid-name", "../invalid"), config=config)
+    assert all(log.name != "valid-name" for log in tl.loggers())
 
 
 def test_for_project_and_production_presets(tmp_path):

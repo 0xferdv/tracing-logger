@@ -190,6 +190,4 @@ MAX_QUEUE_SIZE: int
 MAX_QUEUE_RECORDS: int
 MAX_QUEUED_BYTES: int
 
-def resolve_level(level: int | str) -> int: ...
-
 __version__: str

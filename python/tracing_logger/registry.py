@@ -307,8 +307,18 @@ def preload(
     """
     if isinstance(names, str):
         names = (names,)
+    resolved_names = tuple(names)
+    # 先校验全部名字，再开始创建 runtime；否则中间某个非法名字会让前面已经
+    # 进入 registry/writer 的 logger 留下半套装配结果.
+    for name in resolved_names:
+        if config is not None:
+            config.override(name=name)
+        elif _DEFAULT_CONFIG is not None:
+            _DEFAULT_CONFIG.override(**{**overrides, "name": name})
+        else:
+            LoggerConfig(**{**overrides, "name": name})
     return tuple(
-        get_logger(name, config=config, **overrides) for name in names
+        get_logger(name, config=config, **overrides) for name in resolved_names
     )
 
 
@@ -557,14 +567,15 @@ async def aget_service_logger(
 def get_handlers(
     name: str | None = None,
     *,
-    kind: type[Any] | None = None,
+    kind: type[Any] | str | None = None,
     handler_name: str | None = None,
 ) -> tuple[Handler, ...]:
     """按 logger 名取已初始化的 handler 快照(不会创建 logger).
 
     Args:
         name (str | None, optional): logger 名; 不传用默认名.
-        kind (type[Any] | None, optional): 只保留该 sink 类型的 handler.
+        kind (type[Any] | str | None, optional): 只保留该 sink 类型或类型名
+            （如 `"FileSink"`）的 handler.
         handler_name (str | None, optional): 只保留该名字的 handler.
 
     Returns:
@@ -578,7 +589,9 @@ def get_handlers(
     handlers: tuple[Handler, ...] = entry.runtime.handlers
     if handler_name is not None:
         handlers = tuple(handler for handler in handlers if handler.name == handler_name)
-    if kind is not None:
+    if isinstance(kind, str):
+        handlers = tuple(handler for handler in handlers if handler.kind == kind)
+    elif kind is not None:
         handlers = tuple(handler for handler in handlers if isinstance(handler.sink, kind))
     return handlers
 
@@ -586,14 +599,14 @@ def get_handlers(
 def get_handler(
     name: str | None = None,
     *,
-    kind: type[Any] | None = None,
+    kind: type[Any] | str | None = None,
     handler_name: str | None = None,
 ) -> Handler | None:
     """按 logger 名取第一个 handler; 没有时返回 None.
 
     Args:
         name (str | None, optional): logger 名; 不传用默认名.
-        kind (type[Any] | None, optional): 只在该 sink 类型中查找.
+        kind (type[Any] | str | None, optional): 只在该 sink 类型或类型名中查找.
         handler_name (str | None, optional): 只查找该名字.
 
     Returns:

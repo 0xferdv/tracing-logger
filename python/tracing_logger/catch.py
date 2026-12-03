@@ -22,7 +22,7 @@ from typing import Any, ParamSpec, TypeVar, cast
 P = ParamSpec("P")
 R = TypeVar("R")
 
-ExceptionHandler = Callable[[BaseException, Any], Any]
+ExceptionHandler = Callable[[Exception, Any], Any]
 
 
 def catch(
@@ -78,13 +78,16 @@ def catch(
             except Exception as err:
                 resolved = _resolve_logger_safe(log)
                 if handler is not None:
-                    result = handler(err, resolved)
+                    try:
+                        result = handler(err, resolved)
+                    except Exception as handler_error:
+                        raise handler_error from err
                     if inspect.isawaitable(result):
                         _close_awaitable(result)
                         raise TypeError(
                             "handler used with synchronous catch must not return an awaitable; "
                             "use acatch instead"
-                        ) from None
+                        ) from err
                     if reraise:
                         raise
                     return cast("R | None", result)
@@ -149,9 +152,12 @@ def acatch(
             except Exception as err:
                 resolved = _resolve_logger_safe(log)
                 if handler is not None:
-                    result = handler(err, resolved)
-                    if inspect.isawaitable(result):
-                        result = await result
+                    try:
+                        result = handler(err, resolved)
+                        if inspect.isawaitable(result):
+                            result = await result
+                    except Exception as handler_error:
+                        raise handler_error from err
                     if reraise:
                         raise
                     return cast("R | None", result)

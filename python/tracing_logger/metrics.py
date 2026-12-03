@@ -63,6 +63,8 @@ def prometheus() -> str:
         "# TYPE tracing_logger_queued_bytes gauge",
         "# HELP tracing_logger_peak_queued_bytes Observed peak queued bytes.",
         "# TYPE tracing_logger_peak_queued_bytes gauge",
+        "# HELP tracing_logger_peak_queued_records Observed peak queued records.",
+        "# TYPE tracing_logger_peak_queued_records gauge",
         "# HELP tracing_logger_buffered Records in producer-local batch buffers.",
         "# TYPE tracing_logger_buffered gauge",
         "# HELP tracing_logger_alive Writer threads currently alive.",
@@ -91,6 +93,10 @@ def prometheus() -> str:
             out.append(f'tracing_logger_logger_dropped_total{{logger="{name}",reason="{_escape(reason)}"}} {count}')
         out.append(f'tracing_logger_pending{{logger="{name}"}} {health["pending"]}')
         out.append(f'tracing_logger_queued_bytes{{logger="{name}"}} {health["queued_bytes"]}')
+        out.append(
+            f'tracing_logger_peak_queued_records{{logger="{name}"}} '
+            f'{health["peak_queued_records"]}'
+        )
         out.append(f'tracing_logger_peak_queued_bytes{{logger="{name}"}} {health["peak_queued_bytes"]}')
         out.append(f'tracing_logger_buffered{{logger="{name}"}} {health["buffered"]}')
         out.append(f'tracing_logger_alive{{logger="{name}"}} {int(bool(health["alive"]))}')

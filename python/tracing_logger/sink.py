@@ -407,9 +407,11 @@ class _PythonFileSink:
             return
         steps = rotation.archive_steps(self.path)
         # 目标已存在时不能 replace：会静默覆盖另一个进程/上一次崩溃留下的归档.
-        # 与原生 sink 一致，跳过本次轮转并退避，当前文件继续追加.
+        # 但链式移位里，目标本身也是本轮要被移走的源（`.1 -> .2` 后
+        # 才能 `current -> .1`），这类目标存在是正常的，不能跳过整次轮转.
+        moving = {source for source, _target in steps}
         for source, target in steps:
-            if source.exists() and target.exists():
+            if source.exists() and target.exists() and target not in moving:
                 logger.warning(
                     "rotation target already exists; skipping this rotation: %s -> %s",
                     source,
@@ -888,7 +890,7 @@ class ConsoleSink:
         if not texts:
             return
         if not self._color:
-            payload = "".join((text, LINE_TERMINATOR) for text in texts)
+            payload = "".join(text + LINE_TERMINATOR for text in texts)
         else:
             payload = "".join(self._render_line(text) + LINE_TERMINATOR for text in texts)
         self.stream.write(self._safe_text(payload))

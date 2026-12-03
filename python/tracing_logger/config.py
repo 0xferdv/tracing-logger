@@ -304,6 +304,12 @@ class LoggerConfig:
                 raise ValueError(
                     f"{text_field} must be a non-empty string, got {value!r}"
                 )
+        try:
+            datetime.datetime.now().strftime(self.date_fmt)
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"date_fmt is invalid: {self.date_fmt!r}: {error}"
+            ) from None
         if not isinstance(self.encoding, str) or not self.encoding.strip():  # type: ignore[redundant-expr]
             raise ValueError(
                 f"encoding must be a non-empty string, got {self.encoding!r}"
@@ -772,6 +778,11 @@ def _validate_component(value: str, what: str) -> None:
     if any(ord(char) < 32 or ord(char) == 127 for char in text):
         raise ValueError(
             f"{what} must not contain control characters: {value!r}"
+        )
+    if len(text) > 255 or len(text.encode("utf-8")) > 255:
+        raise ValueError(
+            f"{what} is longer than the 255-byte/character filesystem limit: "
+            f"{value!r}"
         )
     if text in (".", ".."):
         raise ValueError(f"{what} must not be {text!r}")
