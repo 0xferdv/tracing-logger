@@ -542,6 +542,20 @@ def test_json_rejects_custom_fmt(tmp_path):
         tl.LoggerConfig(json=True, fmt="%(message)s custom")
 
 
+def test_get_service_logger_keeps_service_layout_after_setup(tmp_path):
+    tl.setup_logging(
+        tl.LoggerConfig(
+            base_path=tmp_path,
+            name="base",
+            when=None,
+        )
+    )
+    service = tl.get_service_logger("svc")
+    service.info("service")
+    assert service.flush(timeout=10)
+    assert (tmp_path / "svc" / "svc.log").exists()
+
+
 def test_for_project_and_production_presets(tmp_path):
     project = tmp_path / "proj"
     config = tl.LoggerConfig.for_project("api", project_root=project)

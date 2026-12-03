@@ -511,7 +511,11 @@ def get_service_logger(
         return entry.logger
     base = _DEFAULT_CONFIG
     if base is not None:
-        chosen = base.override(**{**overrides, "name": service})
+        # 服务入口必须保持服务布局，不能因为进程先调用过 setup_logging
+        # 就静默退回扁平目录/无单实例锁；显式 overrides 仍然优先.
+        chosen = base.override(
+            **{"name_as_folder": True, "instance_lock": True, **overrides, "name": service}
+        )
     else:
         chosen = LoggerConfig.for_service(service, **{**overrides, "name": service})
     return get_logger(service, config=chosen)
