@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import threading
+import unicodedata
 from pathlib import Path
 
 from tracing_logger._core import InstanceLockedError, RawInstanceLock
@@ -85,18 +86,39 @@ _HELD: dict[str, InstanceLock] = {}
 _HELD_COUNTS: dict[str, int] = {}
 _HELD_GUARD = threading.RLock()
 # 每个 key 一把 RLock，只串行化同一路径的打开/flock，不阻塞其他路径的慢盘 I/O.
-_KEY_LOCKS: dict[str, threading.RLock] = {}
+# 条目同时保存引用计数（`[lock, users]`）：最后一个使用者归还时删除，
+# 避免按租户/请求动态命名 logger 时这张表无界增长.
+_KEY_LOCKS: dict[str, list] = {}
 _KEY_LOCKS_GUARD = threading.Lock()
 
 
 def _key_lock(key: str) -> threading.RLock:
-    """取某个路径的打开锁；调用方随后才去做磁盘 I/O."""
+    """登记一次 key 锁使用，调用方必须用 `_release_key_lock` 归还.
+
+    返回的锁在归还前不会从表里删除：引用计数保证并发 acquire/release 不会
+    为同一路径拿到两个不同的锁对象，否则同进程可重入语义会被破坏.
+    """
     with _KEY_LOCKS_GUARD:
-        lock = _KEY_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _KEY_LOCKS[key] = lock
-        return lock
+        entry = _KEY_LOCKS.get(key)
+        if entry is None:
+            entry = [threading.RLock(), 0]
+            _KEY_LOCKS[key] = entry
+        entry[1] += 1
+        return entry[0]
+
+
+def _release_key_lock(key: str, lock: threading.RLock) -> None:
+    """归还一次 key 锁使用登记；计数归零时删除条目.
+
+    锁本身由调用方的 `with key_lock` 释放；这里只维护引用计数，
+    保证条目删除时没有线程仍持有或等待这把锁.
+    """
+    with _KEY_LOCKS_GUARD:
+        entry = _KEY_LOCKS.get(key)
+        if entry is not None and entry[0] is lock:
+            entry[1] -= 1
+            if entry[1] == 0:
+                del _KEY_LOCKS[key]
 
 
 def acquire_instance_lock(path: Path) -> InstanceLock:
@@ -114,19 +136,22 @@ def acquire_instance_lock(path: Path) -> InstanceLock:
     """
     key = _key(path)
     key_lock = _key_lock(key)
-    with key_lock:
-        with _HELD_GUARD:
-            existing = _HELD.get(key)
-            if existing is not None and existing.held:
-                _HELD_COUNTS[key] = _HELD_COUNTS.get(key, 1) + 1
-                return existing
-        lock = InstanceLock(Path(path))
-        # 建目录/开文件/flock 只阻塞同一路径的其他调用者，不阻塞其他 logger 的锁.
-        lock.acquire()
-        with _HELD_GUARD:
-            _HELD[key] = lock
-            _HELD_COUNTS[key] = 1
-        return lock
+    try:
+        with key_lock:
+            with _HELD_GUARD:
+                existing = _HELD.get(key)
+                if existing is not None and existing.held:
+                    _HELD_COUNTS[key] = _HELD_COUNTS.get(key, 1) + 1
+                    return existing
+            lock = InstanceLock(Path(path))
+            # 建目录/开文件/flock 只阻塞同一路径的其他调用者，不阻塞其他 logger 的锁.
+            lock.acquire()
+            with _HELD_GUARD:
+                _HELD[key] = lock
+                _HELD_COUNTS[key] = 1
+            return lock
+    finally:
+        _release_key_lock(key, key_lock)
 
 
 def release_instance_lock(path: Path) -> None:
@@ -139,16 +164,20 @@ def release_instance_lock(path: Path) -> None:
         None: 无返回值.
     """
     key = _key(path)
-    with _key_lock(key):
-        with _HELD_GUARD:
-            count = _HELD_COUNTS.get(key, 0)
-            if count > 1:
-                _HELD_COUNTS[key] = count - 1
-                return
-            _HELD_COUNTS.pop(key, None)
-            lock = _HELD.pop(key, None)
-            if lock is not None:
-                lock.release()
+    key_lock = _key_lock(key)
+    try:
+        with key_lock:
+            with _HELD_GUARD:
+                count = _HELD_COUNTS.get(key, 0)
+                if count > 1:
+                    _HELD_COUNTS[key] = count - 1
+                    return
+                _HELD_COUNTS.pop(key, None)
+                lock = _HELD.pop(key, None)
+                if lock is not None:
+                    lock.release()
+    finally:
+        _release_key_lock(key, key_lock)
 
 
 def release_all_instance_locks() -> None:
@@ -192,24 +221,32 @@ def close_all_after_fork() -> None:
 
 
 def held_locks() -> tuple[Path, ...]:
-    """本进程当前持有的锁路径(排查用).
+    """本进程当前仍持有的锁路径(排查用).
+
+    直接调用 `InstanceLock.release()` 后，注册表里的条目可能留到下一次
+    acquire/release 才清理；这里按 `held` 过滤，保证返回的就是当前真实持有的锁.
 
     Returns:
         tuple[Path, ...]: 已持有的锁路径.
     """
     with _HELD_GUARD:
-        return tuple(lock.path for lock in _HELD.values())
+        return tuple(lock.path for lock in _HELD.values() if lock.held)
 
 
 def _key(path: Path) -> str:
-    r"""把路径归一成字典键(相对路径与绝对路径要落到同一把锁上).
+    r"""把路径归一成字典键.
 
-    Note:
-        刻意用 `os.path.abspath` 而不是 `Path.resolve()`: 后者会去碰文件系统, 而日志目录
-        完全可能在网络盘上. 再套一层 `normcase`: Windows 路径大小写不敏感.
+    先解析符号链接/junction 与 `..`，再统一 Unicode 归一化形式：同一底层文件
+    的不同写法必须落到同一把锁上，否则别名路径可以绕过锁再拿第二次.
+    解析只在拿锁时发生（每个路径一次），不在写日志热路径上.
     """
     try:
-        return os.path.normcase(os.path.abspath(os.fspath(path)))
+        absolute = os.path.abspath(os.fspath(path))
+        try:
+            resolved = os.path.realpath(absolute)
+        except (OSError, ValueError):  # pragma: no cover - 极端路径
+            resolved = absolute
+        return os.path.normcase(unicodedata.normalize("NFC", resolved))
     except (OSError, ValueError):  # pragma: no cover - 极端路径
         return str(path)
 

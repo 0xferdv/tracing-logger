@@ -176,13 +176,8 @@ Common fields:
 | `console` / `files` | `False` / `True` | Write to stderr / create log files |
 | `queue_size` / `max_queued_bytes` | `65_536` / `None` | Record and estimated-byte budgets |
 | `overflow` / `rate_limit` | `"drop"` / `None` | Drop or backpressure; per-second limit |
-
-`overflow="drop"` is the default: records are dropped when the queue is full, and the
-drop is visible through `dropped` / `drop_reasons`. Use `overflow="block"` or the
-`durable()` preset for audit or reconciliation logs.
 | `flush_each` / `file_buffer_size` | `True` / `64 KiB` | Flush per batch and file buffer size |
 | `sync_on_flush` / `sync_each_batch` | `False` / `False` | fsync on explicit flush / on every batch |
-| `encoding` / `encoding_errors` | `"utf-8"` / `"replace"` | File encoding and unencodable-character policy |
 | `when` / `interval` / `keep` | `"D"` / `1` / `3` | Time rotation and archive retention |
 | `max_bytes` | `None` | Per-file size limit |
 | `compression` | `None` | `"gzip"` / `"zstd"` / `"lz4"` |
@@ -207,10 +202,6 @@ With `name_as_folder=True`, the layout becomes `<base>/<name>/<name>.log`; error
 lock files, and rotated archives stay in that directory. With `proc_split=1/2`, file names
 include the process name or pid, for example `billing_2048.log` and
 `billing_2048_error.log`.
-
-With `flush_each=False`, records remain in Python/OS buffers; a process crash or
-`os._exit()` can lose the current batch. Use explicit `flush()`, or enable
-`sync_on_flush` / `sync_each_batch`, when stronger durability is required.
 
 Project layouts can use `for_project` or `production`:
 
@@ -245,8 +236,7 @@ ok = shutdown()            # reject new records -> drain -> flush/close -> join 
 - `flush()` is a queue barrier. `shutdown()` is idempotent, and `atexit` calls it
   automatically. Both return `bool`.
 - After `shutdown()`, `get_logger()` returns a dropping facade. Call `setup_logging(...)`
-  explicitly to restore logging. Writes through that facade do not raise; they increment
-  `drop_reasons["shutdown"]`.
+  explicitly to restore logging.
 - `dropped()` returns the process-wide drop count. `log.dropped` and
   `health()["dropped"]` use the same counter.
 - After fork, call `setup_logging` in the child. Do not reuse the parent runtime. Windows
@@ -269,10 +259,10 @@ if log.isEnabledFor(10):             # check before building expensive messages
   if `args` are present.
 - `args` are formatted at emit time on the caller thread, so strings are not built early.
 - `exc_info` accepts `True`, an exception object, a tuple, `False`, or `None`.
-- `exception()` attaches a traceback by default; `traceback=False` keeps the exception
-  type and message but omits stack frames. Auto traceback for `error` / `critical` inside
-  `except` is controlled by `auto_exc_info`.
-- `%` formatting failures propagate to the caller instead of silently dropping the record.
+- `exception()` attaches a traceback by default; `traceback=False` disables it. Auto
+  traceback for `error` / `critical` inside `except` is controlled by `auto_exc_info`.
+- Formatting failures never propagate to application code. They are counted under the
+  `format` drop reason and reported once.
 
 Default line format:
 
@@ -313,9 +303,6 @@ log.flush()
   drained before the direct call so ordering is preserved.
 - Batching supports `overflow="drop"` only. Direct calls are required for strict
   backpressure.
-- Batching keeps records in a thread-local buffer. A hard process exit (`os._exit`,
-  `SIGKILL`, crash) can lose the unflushed buffer; call `flush()` or use direct calls when
-  every record must survive a crash.
 
 For counting only, use `NullSink`:
 
@@ -399,13 +386,12 @@ LoggerConfig(
 LoggerConfig(
     base_path="logs",
     name="api",
-    json=True,   # JSON Lines; custom fmt is rejected
+    json=True,   # JSON Lines; fmt is ignored
 )
 ```
 
 JSON fields include `schema/time/level/logger/pid/thread/message`, with optional
-`file/line/module_chain/exception/exception_type/exception_message`. `json=True` cannot be combined with color options
-or a custom `fmt`. `time` uses the same local timezone as the text `asctime` field.
+`file/line/module_chain/exception`. `json=True` cannot be combined with color options.
 Text templates support `asctime`, `msecs`, `process`, `thread`, `module_chain`, `lineno`,
 `levelname`, `message`, and other fields. Unknown fields or conversions raise `ValueError`
 during assembly.
@@ -611,7 +597,15 @@ Archive compression uses `flate2`, `zstd`, `lz4_flex`, and `rayon`.
 
 ## 📈 Star History
 
-[![Star History Chart](https://api.star-history.com/svg?repos=0xferdv/tracing-logger&type=Date)](https://star-history.com/#0xferdv/tracing-logger&Date)
+<p align="center">
+  <a href="https://star-history.com/#0xferdv/tracing-logger&Date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=0xferdv/tracing-logger&type=Date&theme=dark" />
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=0xferdv/tracing-logger&type=Date" />
+      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=0xferdv/tracing-logger&type=Date" />
+    </picture>
+  </a>
+</p>
 
 ## 📄 License
 

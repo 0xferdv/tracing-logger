@@ -91,7 +91,7 @@ def catch(
                     if reraise:
                         raise
                     return cast("R | None", result)
-                _log_failure(resolved, func, err, message)
+                _log_failure(resolved, func, err, message, stack_level=3)
                 if reraise:
                     raise
                 return cast("R | None", default)
@@ -161,7 +161,10 @@ def acatch(
                     if reraise:
                         raise
                     return cast("R | None", result)
-                _log_failure(resolved, func, err, message)
+                # 与同步 catch 一致：跳过 _log_failure/wrapper 两层，把调用点归因到
+                # await 方协程.顶层 Task 的 await 链已经被事件循环断开，无法还原更早的
+                # 调用点，那时会指向 asyncio 内部帧，而不是本库内部.
+                _log_failure(resolved, func, err, message, stack_level=3)
                 if reraise:
                     raise
                 return cast("R | None", default)
@@ -188,7 +191,14 @@ def _resolve_logger_safe(log: Any) -> Any:
         return None
 
 
-def _log_failure(log: Any, func: Callable[..., Any], err: BaseException, message: str | None) -> None:
+def _log_failure(
+    log: Any,
+    func: Callable[..., Any],
+    err: BaseException,
+    message: str | None,
+    *,
+    stack_level: int = 1,
+) -> None:
     """用 logger 记录异常栈; 兼容只有 `error()` 的 LoggerLike."""
     if log is None:
         return
@@ -198,13 +208,21 @@ def _log_failure(log: Any, func: Callable[..., Any], err: BaseException, message
         exception = getattr(log, "exception", None)
         if callable(exception):
             try:
-                exception(text, exc_info=(type(err), err, err.__traceback__))
+                exception(
+                    text,
+                    exc_info=(type(err), err, err.__traceback__),
+                    stack_level=stack_level,
+                )
             except TypeError:
                 # 兼容只接受 message 的自定义 LoggerLike.
                 exception(text)
         else:
             try:
-                log.error(text, exc_info=(type(err), err, err.__traceback__))
+                log.error(
+                    text,
+                    exc_info=(type(err), err, err.__traceback__),
+                    stack_level=stack_level,
+                )
             except TypeError:
                 log.error(text)
 

@@ -1,0 +1,166 @@
+# Linux job 的关键职责：在没有 Windows 本地环境的平台上真正运行
+# io_uring 写入后端、Unix flock 跨进程协调和 os.fork 子进程路径.
+# Python 测试里的 fork/双进程用例在 Windows 上会跳过，在这里必须通过.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (io_uring + fork)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      # PyO3 0.30 + abi3-py312 需要 3.12 解释器/头文件；用 setup-python 提供的版本，
+      # 不依赖发行版自带的 Python 版本.
+      PYO3_PYTHON: python3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/tracing-logger
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check formatting
+        working-directory: crates/tracing-logger
+        run: cargo fmt --check
+
+      - name: Clippy
+        working-directory: crates/tracing-logger
+        run: cargo clippy --all-targets --features "python,compression,tracing" -- -D warnings
+
+      - name: Rust tests
+        working-directory: crates/tracing-logger
+        run: cargo test --features "python,compression,tracing"
+
+      # 基准只做“可编译 + 可运行”门禁（--test 每项跑一次）；共享 runner 的
+      # 绝对数字受噪声影响，不能当硬阈值. 回归门禁在专用 runner 上用
+      # criterion 的 save-baseline/compare 执行.
+      - name: Compile and smoke-run benchmarks
+        working-directory: crates/tracing-logger
+        run: cargo bench --bench emit -- --test
+
+      - name: Rustdoc
+        working-directory: crates/tracing-logger
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --features "python,compression,tracing"
+
+      - name: Build the extension and run Python tests
+        run: |
+          python3 -m venv .venv
+          . .venv/bin/activate
+          python -m pip install --upgrade pip
+          python -m pip install maturin "pytest>=8" zstandard lz4
+          maturin develop
+          pytest -q python/tests
+
+      - name: Verify the io_uring write backend on Linux
+        run: |
+          . .venv/bin/activate
+          python - <<'PY'
+          import tempfile
+          from pathlib import Path
+
+          import tracing_logger as tl
+
+          with tempfile.TemporaryDirectory() as tmp:
+              config = tl.LoggerConfig(
+                  base_path=Path(tmp), name="ci-backend", when=None, files=True
+              )
+              tl.setup_logging(config)
+              log = tl.get_logger("ci-backend")
+              log.info("io_uring probe")
+              assert log.flush(timeout=10)
+              # backend 在 handler_stats 里（顶层没有这个键）.
+              stats = log.health()["handler_stats"][0]
+              backend = stats["io_backend"]
+              payload = config.file_path().read_text(encoding="utf-8")
+              assert "io_uring probe" in payload
+              # 这个作业的职责是真正验证 io_uring：只有内核明确禁用时才接受 buffered，
+              # 否则必须实际用上 io_uring，不能让“环境退化”伪装成验证通过.
+              disabled = None
+              try:
+                  disabled = Path("/proc/sys/kernel/io_uring_disabled").read_text().strip()
+              except OSError:
+                  pass
+              if disabled in (None, "0"):
+                  assert backend == "io_uring", (
+                      f"expected the io_uring backend, got {backend}; "
+                      "io_uring should be available on this runner"
+                  )
+              else:
+                  print(f"io_uring disabled by kernel (io_uring_disabled={disabled})")
+              print(f"io_backend={backend}")
+              tl.shutdown()
+          PY
+
+  windows:
+    name: Windows (IOCP + hidden locks)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+      PYO3_PYTHON: python
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/tracing-logger
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check formatting
+        working-directory: crates/tracing-logger
+        run: cargo fmt --check
+
+      - name: Clippy
+        working-directory: crates/tracing-logger
+        run: cargo clippy --all-targets --features "python,compression,tracing" -- -D warnings
+
+      - name: Rust tests
+        working-directory: crates/tracing-logger
+        run: cargo test --features "python,compression,tracing"
+
+      - name: Build the extension and run Python tests
+        shell: bash
+        run: |
+          python -m venv .venv
+          . .venv/Scripts/activate
+          python -m pip install --upgrade pip
+          python -m pip install maturin "pytest>=8" zstandard lz4
+          maturin develop
+          pytest -q python/tests

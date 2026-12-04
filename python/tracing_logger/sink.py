@@ -15,13 +15,10 @@ FileSink 支持懒打开、大小/时间轮转、归档清理和压缩. 标准 U
 from __future__ import annotations
 
 import contextlib
-import gzip
 import logging
 import os
 import re
-import shutil
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -51,6 +48,15 @@ _LEVEL_STYLE: Final[dict[str, str]] = {
     "CRITICAL": "\033[1;37;41m",  # 白字红底: 最高优先级
 }
 
+#: 数值级别 → 级别名; 批量块已知级别时用于着色，避免依赖格式化文本里的标签.
+_LEVEL_NAME_BY_NO: Final[dict[int, str]] = {
+    10: "DEBUG",
+    20: "INFO",
+    30: "WARNING",
+    40: "ERROR",
+    50: "CRITICAL",
+}
+
 #: ERROR 及以上整行标红; 其余只给级别名上色
 _WHOLE_LINE_LEVELS: Final[frozenset[str]] = frozenset({"ERROR", "CRITICAL"})
 
@@ -59,7 +65,18 @@ _LEVEL_IN_LINE: Final[re.Pattern[str]] = re.compile(r"::(?P<level>[A-Z]+)]")
 
 _WINDOWS_VT_ENABLED: bool = False
 # Python 回退压缩的进程级并发上限；避免每个 sink 各开 2 个任务后无限叠加.
-_COMPRESSION_SEMAPHORE: Final[threading.BoundedSemaphore] = threading.BoundedSemaphore(8)
+# fork 子进程里由 `reset_after_fork()` 换成新的信号量.
+_COMPRESSION_SEMAPHORE: threading.BoundedSemaphore = threading.BoundedSemaphore(8)
+
+
+def reset_after_fork() -> None:
+    """fork 子进程里重建进程级压缩信号量.
+
+    父进程 fork 瞬间可能已有线程占着信号量；继承下来的计数在子进程里永远不会恢复，
+    后续压缩任务会一直等不到槽位.
+    """
+    global _COMPRESSION_SEMAPHORE
+    _COMPRESSION_SEMAPHORE = threading.BoundedSemaphore(8)
 
 
 def _enable_windows_vt() -> None:
@@ -124,45 +141,30 @@ def _colorize_text(text: str) -> str:
     return _colorize(text, found.group("level") if found else "")
 
 
-def _new_private_temp(archive: Path, extension: str) -> Path:
-    """创建唯一的 0600 压缩临时文件.
+def _compressed_archive_exists(target: Path) -> bool:
+    """目标归档是否已以 `.gz/.zst/.lz4` 形式存在.
 
-    确定性的 `<archive>.tmp` 会让两个轮转者互相截断；`mkstemp` 由内核保证唯一性，
-    POSIX 下默认 0600，Windows 使用目录 ACL.
+    另一个进程完成时间轮转并压缩后，明文目标会消失；只检查明文存在性
+    会把“对方已完成”误判成“可以改名”，生成跨间隔的同名明文副本.
     """
-    fd, name = tempfile.mkstemp(
-        prefix=archive.name + extension + ".",
-        suffix=".tmp",
-        dir=archive.parent,
+    return any(
+        target.with_name(target.name + suffix).is_file()
+        for suffix in (".gz", ".zst", ".lz4")
     )
-    os.close(fd)
-    return Path(name)
 
 
-def _payload_size(payload: str, encoding: str) -> int:
+def _payload_size(payload: str, encoding: str, errors: str) -> int:
     """计算文本落到文件后的字节数，包含文本层对行尾的翻译.
 
+    参数：`payload` 是最终文本；`encoding`/`errors` 必须与实际写入一致
+    （默认的 backslashreplace 会把不可编码字符扩成多个字节，按 replace 计量会低估大小）.
     Windows 的 TextIO 会把写入的 ``\\n`` 翻译成 ``\\r\\n``；不能为了算大小先
     ``replace`` 出一份新字符串，直接按换行数量补差值即可.
     """
-    size = len(payload.encode(encoding, "replace"))
+    size = len(payload.encode(encoding, errors))
     if os.linesep != LINE_TERMINATOR:
         size += payload.count(LINE_TERMINATOR) * (len(os.linesep) - len(LINE_TERMINATOR))
     return size
-
-
-def _require_compression_module(codec: str) -> None:
-    """校验 Python 回退输出目标所需的可选 codec 模块（原生输出目标已内置）."""
-    try:
-        if codec == "zstd":
-            import zstandard  # noqa: F401
-        else:
-            import lz4.frame  # noqa: F401
-    except ImportError as err:
-        raise ValueError(
-            f"the Python fallback target for compression={codec!r} requires "
-            f"the {codec} codec library: {err}",
-        ) from None
 
 
 def _native_spec(rotation: Rotation | None) -> dict[str, object] | None:
@@ -183,6 +185,10 @@ def _native_spec(rotation: Rotation | None) -> dict[str, object] | None:
             "max_bytes": rotation.max_bytes,
         }
     if isinstance(rotation, TimeRotation):
+        if rotation._explicit_start:
+            # 原生 sink 从文件 mtime 重新锚定，无法接收调用方固定的起点；
+            # 退到 Python 实现才能让 started_at 在任何 encoding/color 下都生效.
+            return None
         at_time = rotation.at_time
         return {
             "when": rotation.when,
@@ -224,7 +230,7 @@ class _PythonFileSink:
         *,
         rotation: Rotation | None,
         encoding: str,
-        encoding_errors: str = "replace",
+        encoding_errors: str = "backslashreplace",
         min_level: int | None,
         max_level: int | None,
         flush_each: bool,
@@ -253,8 +259,6 @@ class _PythonFileSink:
                 f"got {compression!r}"
             )
         self.compression = compression
-        if compression in ("zstd", "lz4"):
-            _require_compression_module(compression)
         self.rollover_count = 0
         self._lock = threading.RLock()
         self._stream: TextIO | None = None
@@ -262,10 +266,18 @@ class _PythonFileSink:
         # 轮转失败后的退避截止时间（monotonic），避免逐条重试 rename.
         self._rotation_retry_at = 0.0
         self._last_temp_cleanup = 0.0
+        # 跨进程协调锁长等待告警的节流时间（monotonic）.
+        self._last_slow_lock_warn = 0.0
         # 最近轮转的后台压缩任务；大小轮转、close、flush 前会 join.
         self._compression_jobs: list[threading.Thread] = []
         # 与 jobs 对应的源归档；清理 stale 时不能删除仍在压缩的文件.
         self._compression_sources: list[Path] = []
+        # 下一次成功打开是否需要按新文件 mtime 重锚时间表；
+        # 外部轮转后的重开失败时保留，避免退化成每秒重试旧目标.
+        self._reanchor_pending = False
+        # 跨进程协调锁：与原生 sink/其他进程串行化“轮转 + 追加”.
+        # 锁文件按真实路径命名，目录别名/junction 会落到同一把锁.
+        self._coordination: _core.FileLock | None = None
 
     def matches(self, level_no: int) -> bool:
         """判断级别是否落在 `[min_level, max_level)` 内.
@@ -286,7 +298,7 @@ class _PythonFileSink:
         payload = text + LINE_TERMINATOR
         size = 0
         if self.rotation is not None:
-            size = _payload_size(payload, self.encoding)
+            size = _payload_size(payload, self.encoding, self.encoding_errors)
             if (
                 self._size > 0
                 and time.monotonic() >= self._rotation_retry_at
@@ -297,11 +309,12 @@ class _PythonFileSink:
         if stream is None:  # pragma: no cover
             return
         stream.write(payload)
-        if flush:
+        if flush or self.sync_each_batch:
             stream.flush()
-            if self.sync_each_batch:
-                with contextlib.suppress(OSError, ValueError):
-                    os.fsync(stream.fileno())
+        if self.sync_each_batch:
+            # durable 语义下不能吞 fsync 失败：写线程会把本批计为失败并走兜底，
+            # 否则调用方会看到“成功”但数据仍可能只在页缓存里.
+            os.fsync(stream.fileno())
         if self.rotation is not None:
             self._size += size
 
@@ -315,7 +328,17 @@ class _PythonFileSink:
             None: 无返回值.
         """
         with self._lock:
-            self._write_one(text, flush=self.flush_each)
+            # 先打开文件再取协调锁：锁对象在 `_open()` 里创建，反过来会让每个
+            # 新进程的首条记录在锁外写入，并可能在并发轮转后落进已改名的归档.
+            self._open()
+            self._coordination_acquire()
+            try:
+                self._sync_with_disk_locked()
+                self._write_one(
+                    text, flush=self.flush_each or self.rotation is not None
+                )
+            finally:
+                self._coordination_release()
 
     def write_many(self, texts: list[str]) -> None:
         """批量写多行.
@@ -327,7 +350,65 @@ class _PythonFileSink:
             None: 无返回值.
         """
         with self._lock:
-            self._write_many_locked(texts)
+            self._open()
+            self._coordination_acquire()
+            try:
+                self._sync_with_disk_locked()
+                self._write_many_locked(texts)
+            finally:
+                self._coordination_release()
+
+    def _coordination_acquire(self) -> None:
+        """获取跨进程协调锁（阻塞；其他进程完成本批写入/轮转后返回）."""
+        lock = self._coordination
+        if lock is not None:
+            started = time.monotonic()
+            lock.acquire()
+            # 锁本身不设超时（丢日志比等待更糟），但持锁方被挂起/文件系统卡住
+            # 时这里会静默等待；把长等待暴露出来，至少让运维知道有其他进程卡住了.
+            waited = time.monotonic() - started
+            now = time.monotonic()
+            if waited >= 1.0 and now - self._last_slow_lock_warn >= 60.0:
+                self._last_slow_lock_warn = now
+                logger.warning(
+                    "waited %.1fs for the cross-process log lock (%s); "
+                    "another process may be stuck or the filesystem is slow",
+                    waited,
+                    self.path,
+                )
+
+    def _coordination_release(self) -> None:
+        """释放跨进程协调锁；未持有时是空操作."""
+        lock = self._coordination
+        if lock is not None:
+            lock.release()
+
+    def _sync_with_disk_locked(self) -> None:
+        """协调锁内把本进程句柄与磁盘对齐.
+
+        另一个进程轮转后，当前句柄指向已改名的归档；继续写会把新记录写进归档，
+        随后可能被 keep 清理淘汰.这里检测文件身份变化，先把本进程缓冲写到旧文件
+        （数据不丢），再重新打开活动路径；身份未变时只更新记账长度.
+        """
+        stream = self._stream
+        if stream is None:
+            return
+        try:
+            path_stat = self.path.stat()
+            fd_stat = os.fstat(stream.fileno())
+        except (OSError, ValueError):
+            # 文件被删除/句柄失效：重新打开路径（目录已在 _open 中创建），
+            # 并让时间策略按新文件重锚，避免沿用已过期的轮转边界.
+            self._close()
+            self._reanchor_pending = True
+            self._open()
+            return
+        if (fd_stat.st_dev, fd_stat.st_ino) != (path_stat.st_dev, path_stat.st_ino):
+            self._close()
+            self._reanchor_pending = True
+            self._open()
+            return
+        self._size = path_stat.st_size
 
     def _write_many_locked(self, texts: list[str]) -> None:
         """批量写多行；调用方持有 `self._lock`."""
@@ -337,11 +418,12 @@ class _PythonFileSink:
             # 轮转需要逐条精确大小；批末只 flush 一次，而不是逐行 flush.
             for text in texts:
                 self._write_one(text, flush=False)
-            if self.flush_each and self._stream is not None:
+            if self._stream is not None and (
+                self.flush_each or self.rotation is not None or self.sync_each_batch
+            ):
                 self._stream.flush()
                 if self.sync_each_batch:
-                    with contextlib.suppress(OSError, ValueError):
-                        os.fsync(self._stream.fileno())
+                    os.fsync(self._stream.fileno())
             return
         self._open()
         payload = "".join(text + LINE_TERMINATOR for text in texts)
@@ -349,6 +431,9 @@ class _PythonFileSink:
         if stream is None:  # pragma: no cover
             return
         stream.write(payload)
+        if self.sync_each_batch:
+            stream.flush()
+            os.fsync(stream.fileno())
 
     def flush(self) -> None:
         """刷新缓冲并等待在途压缩完成."""
@@ -359,8 +444,7 @@ class _PythonFileSink:
             if self._stream is not None:
                 self._stream.flush()
                 if self.sync_on_flush:
-                    with contextlib.suppress(OSError, ValueError):
-                        os.fsync(self._stream.fileno())
+                    os.fsync(self._stream.fileno())
 
     def close(self) -> None:
         """关闭文件并等待压缩线程结束."""
@@ -378,6 +462,10 @@ class _PythonFileSink:
         self._lock = threading.RLock()
         self._compression_jobs = []
         self._compression_sources = []
+        # 协调锁句柄在 fork 后与父进程共享同一个 open file description：
+        # 复用它父子之间不会互斥，子进程解锁还会连带释放父进程的锁.
+        # 丢弃引用，下一次写入按路径重新打开自己的锁文件.
+        self._coordination = None
         stream, self._stream = self._stream, None
         if stream is None:
             return
@@ -411,12 +499,43 @@ class _PythonFileSink:
             self._open()
             return
         steps = rotation.archive_steps(self.path)
+        if not rotation.shifts_archives():
+            for source, target in steps:
+                if (
+                    source.exists()
+                    and not target.exists()
+                    and _compressed_archive_exists(target)
+                ):
+                    rotation.advance(time.time())
+                    self._rotation_retry_at = 0.0
+                    logger.warning(
+                        "time archive already exists in compressed form (another "
+                        "writer completed this rotation); advancing the schedule: "
+                        "%s",
+                        target,
+                    )
+                    self._open()
+                    return
         # 目标已存在时不能 replace：会静默覆盖另一个进程/上一次崩溃留下的归档.
         # 但链式移位里，目标本身也是本轮要被移走的源（`.1 -> .2` 后
         # 才能 `current -> .1`），这类目标存在是正常的，不能跳过整次轮转.
         moving = {source for source, _target in steps}
         for source, target in steps:
             if source.exists() and target.exists() and target not in moving:
+                if not rotation.shifts_archives():
+                    # 时间命名下目标唯一：它已存在说明另一个进程完成了同一间隔的
+                    # 轮转（例如双方同时越过边界，对方先改名）. 必须推进时间表，
+                    # 否则本进程会永远卡在这个目标上、每秒重试一次.
+                    rotation.advance(time.time())
+                    self._rotation_retry_at = 0.0
+                    logger.warning(
+                        "time archive already exists (another writer completed this "
+                        "rotation); advancing the schedule: %s -> %s",
+                        source,
+                        target,
+                    )
+                    self._open()
+                    return
                 logger.warning(
                     "rotation target already exists; skipping this rotation: %s -> %s",
                     source,
@@ -425,7 +544,47 @@ class _PythonFileSink:
                 self._rotation_retry_at = time.monotonic() + 1.0
                 self._open()
                 return
+        # 移位前锁住本轮所有将被改名的归档.另一个进程的压缩线程持有源归档锁时
+        # 整体退避：否则改名后对方仍按旧路径删除源文件，会删掉我们刚生成的 `.1`.
+        archive_locks: list[_core.FileLock] = []
         try:
+            for source, _target in steps:
+                if source == self.path or not source.exists():
+                    continue
+                try:
+                    lock = _core.FileLock(str(source), create=False)
+                    acquired = lock.try_acquire()
+                except OSError as err:
+                    logger.warning(
+                        "cannot lock an archive for rotation; skipping this rotation: %s - %s",
+                        source,
+                        err,
+                    )
+                    self._rotation_retry_at = time.monotonic() + 1.0
+                    self._open()
+                    return
+                if not acquired:
+                    logger.warning(
+                        "archive cannot be shifted while another process compresses it; "
+                        "skipping this rotation: %s",
+                        source,
+                    )
+                    self._rotation_retry_at = time.monotonic() + 1.0
+                    self._open()
+                    return
+                archive_locks.append(lock)
+            # 加锁后重新扫描：压缩提交可能在“扫描 → 加锁”之间把 `.N` 改名成
+            # 隐藏的 purging 名并生成 `.N.gz`. 计划与磁盘不一致时整次退避，
+            # 下一轮按新快照移位；不能按旧计划 replace，否则会覆盖刚生成的归档.
+            fresh = rotation.archive_steps(self.path)
+            if fresh != steps:
+                logger.warning(
+                    "archive layout changed while planning rotation; retrying later: %s",
+                    self.path,
+                )
+                self._rotation_retry_at = time.monotonic() + 1.0
+                self._open()
+                return
             for source, target in steps:
                 if source.exists():
                     source.replace(target)
@@ -436,6 +595,9 @@ class _PythonFileSink:
             self._rotation_retry_at = time.monotonic() + 1.0
             self._open()
             return
+        finally:
+            for lock in archive_locks:
+                lock.release()
         if steps:
             self._start_compression(steps[-1][1])
         self._cleanup_temps()
@@ -445,7 +607,12 @@ class _PythonFileSink:
         self._open()
 
     def _start_compression(self, archive: Path) -> None:
-        """在 helper 线程压缩轮转归档；写路径不等待压缩."""
+        """在 helper 线程压缩轮转归档；写路径不等待压缩.
+
+        Note:
+            并发上限或归档锁被占用时本轮放弃压缩且没有后续重试：明文归档仍完整可读，
+            由 keep 清理策略正常淘汰，但“开启压缩后每个归档最终都是压缩文件”不成立.
+        """
         if self.compression is None or not archive.exists():
             return
         # 回收已结束线程，同时保持 jobs/sources 一一对应.
@@ -467,9 +634,27 @@ class _PythonFileSink:
                 archive,
             )
             return
+        # 在协调锁内锁住源归档：其他进程移位 `.1/.2` 前会探测这把锁，
+        # 压缩完成前不会把源文件改名，最终删除也就不会误删新归档.
+        try:
+            source_lock = _core.FileLock(str(archive), create=False)
+            if not source_lock.try_acquire():
+                logger.warning(
+                    "archive is already being compressed by another process; "
+                    "leaving it uncompressed: %s",
+                    archive,
+                )
+                return
+        except OSError as err:
+            logger.warning(
+                "cannot lock archive for compression (left uncompressed): %s - %s",
+                archive,
+                err,
+            )
+            return
         thread = threading.Thread(
             target=self._compress_archive,
-            args=(archive,),
+            args=(archive, source_lock),
             name="tracing-log-compress",
             daemon=True,
         )
@@ -481,7 +666,7 @@ class _PythonFileSink:
                 archive,
                 err,
             )
-            self._compress_archive(archive)
+            self._compress_archive(archive, source_lock)
             return
         self._compression_jobs.append(thread)
         self._compression_sources.append(archive)
@@ -493,65 +678,54 @@ class _PythonFileSink:
         for job in jobs:
             job.join()
 
-    def _compress_archive(self, archive: Path) -> None:
-        """压缩一个轮转归档（仅 Python 回退输出目标）."""
+    def _compress_archive(
+        self, archive: Path, source_lock: _core.FileLock | None = None
+    ) -> None:
+        """压缩轮转归档：Rust 侧复用持锁句柄压缩并改名，放锁后删除待删源文件.
+
+        原因：Windows 的字节范围锁对同一文件的其他句柄同样生效，Python 再按路径
+        打开源文件会读到 `ERROR_LOCK_VIOLATION`；压缩必须在 `_core` 内复用持锁
+        句柄完成，源文件在锁内改名，删除在锁外按唯一路径进行.
+        """
+        purge: Path | None = None
+        try:
+            if source_lock is not None:
+                result = self._compress_locked(archive, source_lock)
+                if result is not None:
+                    _target, purge = result
+        finally:
+            if source_lock is not None:
+                source_lock.release()
+        if purge is not None:
+            with contextlib.suppress(OSError):
+                purge.unlink()
+
+    def _compress_locked(
+        self, archive: Path, source_lock: _core.FileLock
+    ) -> tuple[Path, Path] | None:
+        """在持锁状态下压缩；返回 `(压缩目标, 待删源路径)`，失败返回 `None`."""
         codec = self.compression
         if codec is None or not archive.exists():
-            return
+            return None
         if not _COMPRESSION_SEMAPHORE.acquire(blocking=False):
             logger.warning(
                 "global compression job limit reached (8); keeping this archive uncompressed: %s",
                 archive,
             )
-            return
-        extension = {"gzip": ".gz", "zstd": ".zst", "lz4": ".lz4"}[codec]
-        target = archive.with_name(archive.name + extension)
+            return None
         try:
-            # 唯一临时名：两个轮转者不会互相截断对方的 .tmp.
-            temporary = _new_private_temp(archive, extension)
-            try:
-                # 编解码器流式处理：把多 GB 归档读成一个 bytes 会占用 2–3 倍归档大小的内存，
-                # 在受限容器里可能 OOM.
-                if codec == "gzip":
-                    with open(archive, "rb") as source, gzip.open(temporary, "wb") as target_file:
-                        shutil.copyfileobj(source, target_file, length=1 << 20)
-                elif codec == "zstd":
-                    import zstandard  # type: ignore[import-not-found]
-
-                    size = archive.stat().st_size
-                    compressor = zstandard.ZstdCompressor(write_content_size=True, threads=2)
-                    with open(archive, "rb") as source, open(temporary, "wb") as target_file:
-                        # 把源大小写进 header，一次性解码器无需额外提示.
-                        compressor.copy_stream(source, target_file, size=size)
-                else:
-                    import lz4.frame  # type: ignore[import-not-found]
-
-                    with open(archive, "rb") as source, lz4.frame.open(temporary, "wb") as target_file:
-                        shutil.copyfileobj(source, target_file, length=1 << 20)
-                with open(temporary, "rb+") as handle:
-                    os.fsync(handle.fileno())
-                # replace 原子覆盖目标；不要提前 unlink，否则 replace 失败会毁掉旧归档.
-                temporary.replace(target)
-                try:
-                    archive.unlink()
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    # 与原生 sink 的失败处理一致：只保留一份归档.
-                    with contextlib.suppress(OSError):
-                        target.unlink()
-                    raise
-            except Exception as err:  # noqa: BLE001 - 压缩失败时保留明文归档
-                with contextlib.suppress(OSError):
-                    temporary.unlink(missing_ok=True)
-                logger.warning(
-                    "archive compression failed (source file kept): %s - %s", archive, err
-                )
+            target, purge = source_lock.compress(codec)
+            return Path(target), Path(purge)
+        except Exception as err:  # noqa: BLE001 - 压缩失败时保留明文归档
+            logger.warning(
+                "archive compression failed (source file kept): %s - %s", archive, err
+            )
+            return None
         finally:
             _COMPRESSION_SEMAPHORE.release()
 
     def _cleanup_temps(self) -> None:
-        """清理超过一小时的压缩临时文件（崩溃残留）."""
+        """清理超过一小时的压缩临时文件与待删归档（崩溃残留）."""
         now = time.monotonic()
         if now - self._last_temp_cleanup < 60.0:
             return
@@ -563,7 +737,9 @@ class _PythonFileSink:
         except OSError:
             return
         for candidate in entries:
-            if not candidate.name.startswith(prefix) or not candidate.name.endswith(".tmp"):
+            is_temp = candidate.name.startswith(prefix) and candidate.name.endswith(".tmp")
+            is_purge = candidate.name.startswith(".") and candidate.name.endswith(".purging")
+            if not (is_temp or is_purge):
                 continue
             try:
                 if candidate.is_file() and candidate.stat().st_mtime < cutoff:
@@ -585,26 +761,75 @@ class _PythonFileSink:
         for path in rotation.stale(self.path, existing):
             if path in active:
                 continue
+            # 与压缩/移位同协议：拿不到归档锁说明另一个进程正在压缩或准备移位，
+            # 本轮保留，下一轮再清理. 锁持有到删除完成，避免探测后对方立刻接手.
             try:
-                path.unlink(missing_ok=True)
+                lock = _core.FileLock(str(path), create=False)
+            except FileNotFoundError:
+                continue
             except OSError as err:
                 logger.warning(
-                    "failed to remove an old archive (skipped): %s - %s", path, err
+                    "cannot lock an old archive for cleanup (skipped): %s - %s",
+                    path,
+                    err,
                 )
+                continue
+            try:
+                if not lock.try_acquire():
+                    continue
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as err:
+                    logger.warning(
+                        "failed to remove an old archive (skipped): %s - %s", path, err
+                    )
+            finally:
+                lock.release()
 
     def _open(self) -> None:
-        """懒打开活动文件；Unix 默认拒绝符号链接."""
+        """懒打开活动文件；默认拒绝符号链接.
+
+        Note:
+            检测到活动文件被其他进程轮转时，调用方先置 `_reanchor_pending`：
+            时间策略按新文件 mtime 重算边界；正常懒打开仍只锚定一次.
+            打开失败时标志保留，下一批重试仍然重锚.
+            这是检查后打开的尽力防护；检查与 `os.open` 之间仍有竞态，
+            POSIX 侧额外用 `O_NOFOLLOW` 兜底叶子路径，父目录链接/junction
+            不在检查范围内. 高安全场景应把日志目录放在受控位置.
+        """
         if self._stream is not None:
             return
+        reanchor = self._reanchor_pending
+        if not self.follow_symlinks and self.path.is_symlink():
+            # POSIX 侧还有 O_NOFOLLOW 兜底；Windows 没有等价打开标志，
+            # 必须在打开前显式拒绝，否则预置链接会把日志写到目录之外.
+            raise OSError(
+                f"refusing to follow a symbolic link at {self.path}; "
+                "set follow_symlinks=True to allow it"
+            )
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self._coordination is None:
+            # 与原生 sink 相同的锁文件命名：只解析父目录（别名/junction 共用一把锁），
+            # 叶文件名保持配置原样.
+            # 不能 realpath 叶文件：Windows 会在打开句柄后返回它**此刻**的名字，
+            # 若另一进程恰在首次打开期间把 app.log 轮转成 app.log.1，就会推导出
+            # .app.log.1.wlock，从此与其他进程使用不同的锁，写入/轮转不再互斥.
+            resolved_dir = Path(os.path.realpath(self.path.parent))
+            self._coordination = _core.FileLock(
+                str(resolved_dir / f".{self.path.name}.wlock")
+            )
         try:
             stat = self.path.stat()
         except FileNotFoundError:
             stat = None
         self._size = stat.st_size if stat is not None else 0
-        if stat is not None and self.rotation is not None:
+        if self.rotation is not None:
             try:
-                self.rotation.on_open(stat.st_mtime)
+                if reanchor:
+                    # 新活动文件不存在时用当前时间，保证计划落在未来.
+                    self.rotation.reanchor(stat.st_mtime if stat is not None else time.time())
+                elif stat is not None:
+                    self.rotation.on_open(stat.st_mtime)
             except Exception as err:  # noqa: BLE001
                 logger.warning(
                     "failed to restore the rotation schedule from file mtime (skipped): %s",
@@ -624,6 +849,8 @@ class _PythonFileSink:
         if os.name == "posix":
             with contextlib.suppress(OSError):
                 self.path.chmod(0o600)
+        # 只有成功打开才消费重锚意图；失败保留到下一批.
+        self._reanchor_pending = False
 
     def _close(self) -> None:
         """flush 并关闭当前文件句柄；flush/close 错误向上抛出."""
@@ -651,7 +878,7 @@ class FileSink:
         *,
         rotation: Rotation | None = None,
         encoding: str = "utf-8",
-        encoding_errors: str = "replace",
+        encoding_errors: str = "backslashreplace",
         min_level: int | None = None,
         max_level: int | None = None,
         flush_each: bool = True,
@@ -683,20 +910,24 @@ class FileSink:
         self.compression = compression
         self.color = bool(color)
         self.matches_all_levels = min_level is None and max_level is None
-        spec = _native_spec(rotation)
         self._native: _core.FileSinkCore | None = None
         self._impl: _PythonFileSink | None = None
+        self._open()
+
+    def _open(self) -> None:
+        """按当前参数创建原生或 Python 文件实现；fork 子进程重建时复用."""
+        spec = _native_spec(self.rotation)
         # ANSI 着色在 Python 包装层完成；彩色文件走 Python 实现，
         # 避免原生核心绕过 write_many 导致颜色丢失.
-        if spec is not None and _core.encoding_supported(encoding) and not self.color:
+        if spec is not None and _core.encoding_supported(self.encoding) and not self.color:
             self._native = _core.FileSinkCore(
                 str(self.path),
-                encoding=encoding,
-                min_level=min_level,
-                max_level=max_level,
-                flush_each=flush_each,
-                buffer_size=buffer_size,
-                compression=compression,
+                encoding=self.encoding,
+                min_level=self.min_level,
+                max_level=self.max_level,
+                flush_each=self.flush_each,
+                buffer_size=self.buffer_size,
+                compression=self.compression,
                 sync_on_flush=self.sync_on_flush,
                 follow_symlinks=self.follow_symlinks,
                 sync_each_batch=self.sync_each_batch,
@@ -705,18 +936,28 @@ class FileSink:
         else:
             self._impl = _PythonFileSink(
                 self.path,
-                rotation=rotation,
-                encoding=encoding,
-                encoding_errors=encoding_errors,
-                min_level=min_level,
-                max_level=max_level,
-                flush_each=flush_each,
-                buffer_size=buffer_size,
-                compression=compression,
+                rotation=self.rotation,
+                encoding=self.encoding,
+                encoding_errors=self.encoding_errors,
+                min_level=self.min_level,
+                max_level=self.max_level,
+                flush_each=self.flush_each,
+                buffer_size=self.buffer_size,
+                compression=self.compression,
                 sync_on_flush=self.sync_on_flush,
                 follow_symlinks=self.follow_symlinks,
                 sync_each_batch=self.sync_each_batch,
             )
+
+    def reopen_after_fork(self) -> None:
+        """fork 子进程里重新打开输出文件.
+
+        父进程的句柄已被 `discard_after_fork()` 重定向到 `/dev/null`；
+        子进程要沿用同一路径，必须新建自己的文件描述符，不能继续用继承的 writer.
+        """
+        self._native = None
+        self._impl = None
+        self._open()
 
     def matches(self, level_no: int) -> bool:
         """按级别区间过滤(默认全收).
@@ -762,6 +1003,36 @@ class FileSink:
             return
         if self.color:
             texts = [_colorize_text(text) for text in texts]
+        self._write_many_uncolored(texts)
+
+    def write_block(self, level_no: int, block: str) -> None:
+        """写一批同级别文本；级别由 writer 直接给出，不依赖 fmt 的文本结构.
+
+        Args:
+            level_no (int): 块内统一级别（已由 logger 过滤）.
+            block (str): 以 ``\\n`` 分隔的多行文本，不含末尾换行.
+
+        Returns:
+            None: 无返回值.
+
+        原因：彩色文件此前只能从格式化后的文本正则反推级别，自定义 `fmt` 不含
+        ``::LEVEL]`` 时会静默失去颜色；批次携带的数值级别才可靠.
+        """
+        if not block:
+            return
+        texts = block.splitlines()
+        if not texts:
+            return
+        if self.color:
+            level_name = _LEVEL_NAME_BY_NO.get(level_no)
+            if level_name is not None:
+                texts = [_colorize(text, level_name) for text in texts]
+        self._write_many_uncolored(texts)
+
+    def _write_many_uncolored(self, texts: list[str]) -> None:
+        """批量写已处理颜色的文本（调用方负责着色策略）."""
+        if not texts:
+            return
         if self._native is not None:
             self._native.write_many(texts)
             return
@@ -861,7 +1132,8 @@ class ConsoleSink:
         try:
             payload.encode(encoding)
         except UnicodeEncodeError:
-            return payload.encode(encoding, "replace").decode(encoding, "replace")
+            # 用可逆转义而不是 "?"，否则控制台日志会不可恢复地丢失非 ASCII 字符.
+            return payload.encode(encoding, "backslashreplace").decode(encoding)
         return payload
 
     def write_block(self, level_no: int, block: str) -> None:
@@ -877,10 +1149,20 @@ class ConsoleSink:
         Returns:
             None: 无返回值.
         """
-        del level_no  # 级别已在 logger 侧过滤；着色由行内级别标签决定.
         if not block:
             return
         if self._color:
+            level_name = _LEVEL_NAME_BY_NO.get(level_no)
+            if level_name is not None:
+                # 自定义 fmt 可能不含级别标签；批次已告诉我们是同一级别，
+                # 直接用数值级别着色，不再从文本正则反推.
+                payload = "".join(
+                    _colorize(text, level_name) + LINE_TERMINATOR
+                    for text in block.splitlines()
+                )
+                self.stream.write(self._safe_text(payload))
+                self.stream.flush()
+                return
             self.write_many(block.splitlines())
             return
         self.stream.write(self._safe_text(block))

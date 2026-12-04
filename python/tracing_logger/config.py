@@ -28,11 +28,27 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final
 
-from tracing_logger._core import MAX_QUEUE_RECORDS, MAX_QUEUE_SIZE, MAX_QUEUED_BYTES
+from tracing_logger._core import (
+    MAX_QUEUE_RECORDS,
+    MAX_QUEUE_SIZE,
+    MAX_QUEUED_BYTES,
+    NullSink,
+    validate_format,
+)
 from tracing_logger.protocol import Handler, Sink
 
-# 默认 logger 名; 其落盘布局是 runlog.log + error.log.
-DEFAULT_NAME: Final[str] = "runlog"
+# 默认 logger 名; 其落盘布局是 run.log + error.log.
+DEFAULT_NAME: Final[str] = "run"
+
+# 与标准库数值完全一致的级别常量；`resolve_level` 和原生 logger 都直接接受这些整数.
+DEBUG: Final[int] = logging.DEBUG
+INFO: Final[int] = logging.INFO
+WARNING: Final[int] = logging.WARNING
+WARN: Final[int] = logging.WARN
+ERROR: Final[int] = logging.ERROR
+CRITICAL: Final[int] = logging.CRITICAL
+FATAL: Final[int] = logging.FATAL
+NOTSET: Final[int] = logging.NOTSET
 
 # 默认格式: [时间-毫秒] [pid:线程id] [模块::行号::级别] > 正文.
 # module_chain 取调用方模块路径最后 3 段, 点号转为 `::`.
@@ -96,6 +112,8 @@ class LoggerConfig:
         fmt (str): 文本格式.
         date_fmt (str): 时间格式.
         encoding (str): 文件编码.
+        encoding_errors (str): 落盘编码错误策略. 格式化阶段遇到孤立代理项时统一
+            转成 `\\udxxx` 文本（与 `backslashreplace` 一致），不会先变成 U+FFFD.
         console (bool): 是否输出到控制台.
         files (bool): 是否写文件.
         color (bool | None): 控制台颜色; None 自动判断.
@@ -103,10 +121,15 @@ class LoggerConfig:
         flush_each (bool): 每批结束是否 flush.
         sync_on_flush (bool): flush/close 是否 fsync.
         sync_each_batch (bool): 每批是否 fsync.
-        follow_symlinks (bool): 是否允许日志路径跟随符号链接.
+        follow_symlinks (bool): 是否允许日志路径跟随符号链接. 关闭时做打开前检查，
+            Unix 叶子路径另有 `O_NOFOLLOW` 兜底；这是尽力防护，检查与打开之间仍有
+            竞态，父目录/junction 不在此检查范围内.
         file_buffer_size (int): 文件缓冲字节数.
         compression (str | None): 归档压缩算法.
         producer_batch_size (int): 内部批量缓冲的记录数上限（log_batch=True 时生效）.
+            该缓冲会减少队列消息数，但进程被 SIGKILL/os._exit 硬退出时，尚未刷入
+            队列的尾部记录无法落盘；关键记录请用 log_batch=False，或在退出前调用
+            `flush()`/`shutdown()`.
         producer_batching (bool): 旧版全局批量开关；新代码用 log.info(..., log_batch=True).
         producer_flush_interval_ms (float): 缓冲最大滞留毫秒数.
         isolate_python_sinks (bool): Python 输出目标是否使用独立写线程.
@@ -121,14 +144,18 @@ class LoggerConfig:
         queue_size (int): 队列记录数上限; 上限为 ``MAX_QUEUE_SIZE``, 且与批量缓冲合计不超过
             ``MAX_QUEUE_RECORDS``.
         max_queued_bytes (int | None): 队列正文字节预算; 上限为 ``MAX_QUEUED_BYTES``.
+            这是估算值（正文 + 结构体 + 过滤器上下文的浅层估值），不是内存硬上限：
+            过滤器保留的自定义对象、嵌套容器可能超出估算.
         rate_limit (int | None): 每秒入队记录上限.
-        overflow (str): 队列满策略, ``drop`` 或 ``block``.
         shutdown_timeout (float): 关停排空的秒数上限.
         worker_restarts (int): 写线程异常退出后的重启次数.
         traceback (bool): exception 是否附带异常栈.
         auto_exc_info (bool): error/critical 是否自动附带当前异常栈.
         sinks (tuple[Sink | Handler, ...]): 额外输出目标.
-        instance_lock (bool): 是否启用单实例锁.
+        instance_lock (bool): 是否启用单实例锁. 对每个已知文件落点（`files=True`
+            的默认文件，以及 `sinks` 里的内置 `FileSink`/`FileSinkCore`）在相邻的
+            `<file>.lock` 上取锁；两个进程不能同时写同一个文件. 自定义 sink 的路径
+            无法枚举，不在此保护范围内，需自行保证唯一.
 
     Raises:
         ValueError: 任一字段非法.
@@ -173,14 +200,13 @@ class LoggerConfig:
     auto_exc_info: bool = True
     sinks: tuple[Sink | Handler, ...] = ()
     instance_lock: bool = False
-    overflow: str = "drop"
     # 新字段追加在末尾，避免改变既有位置参数顺序.
     max_queued_bytes: int | None = None
     rate_limit: int | None = None
     sync_each_batch: bool = False
     follow_symlinks: bool = False
     json: bool = False
-    encoding_errors: str = "replace"
+    encoding_errors: str = "backslashreplace"
 
     def __post_init__(self) -> None:
         """校验并归一化; 任何非法取值都在这里抛 `ValueError`."""
@@ -191,6 +217,11 @@ class LoggerConfig:
             None if self.max_queued_bytes is None else _require_positive_int(self.max_queued_bytes, "max_queued_bytes")
         )
         rate_limit = None if self.rate_limit is None else _require_positive_int(self.rate_limit, "rate_limit")
+        if rate_limit is not None and rate_limit > 0xFFFF_FFFF:
+            # Rust 侧按 u32 接收；超界值在这里拒绝，避免延迟到 get_logger 才抛 OverflowError.
+            raise ValueError(
+                f"rate_limit must not exceed {0xFFFF_FFFF}, got {rate_limit}"
+            )
         file_buffer_size = _require_positive_int(self.file_buffer_size, "file_buffer_size")
         producer_batch_size = _require_positive_int(self.producer_batch_size, "producer_batch_size")
         # 队列上限由打包预算决定: 超出后 runtime 无法表示, 与其在启动阶段失败,
@@ -283,18 +314,6 @@ class LoggerConfig:
                     f"got {self.compression!r}",
                 )
         object.__setattr__(self, "compression", compression)
-        overflow = str(self.overflow).strip().lower()
-        if overflow not in ("drop", "block"):
-            raise ValueError(
-                f"overflow must be 'drop' or 'block', got {self.overflow!r}"
-            )
-        object.__setattr__(self, "overflow", overflow)
-        if self.producer_batching and overflow == "block":
-            # 旧版全局批量与 block 背压冲突；逐条 log_batch=True 在 block 模式下
-            # 会自动回退直投，不走这里.
-            raise ValueError(
-                "producer_batching cannot be combined with overflow='block'"
-            )
 
         # 这些值会被直接拼进文件名/目录名: 不校验的话 `get_logger("../../x")` 能把日志写到
         # 日志目录之外. 宁可启动时报错, 也不静默写到别处.
@@ -303,12 +322,20 @@ class LoggerConfig:
             _require_component(self.folder, "folder")
         if self.proc_tag is not None:
             _require_component(self.proc_tag, "proc_tag")
+        if self.files:
+            # 实际文件名会在名字后追加 `.log` / `_error.log`（以及进程后缀）；
+            # 只按裸名字判断 255 字节上限会把失败推迟到首次写盘（OS error 123），
+            # 而且那时 API 看起来仍然“成功”.
+            _validate_component(self.file_path(self.name).name, "logger name")
+            _validate_component(self.error_file_path(self.name).name, "logger name")
         for text_field in ("fmt", "date_fmt"):
             value = getattr(self, text_field)
             if not isinstance(value, str) or not value:
                 raise ValueError(
                     f"{text_field} must be a non-empty string, got {value!r}"
                 )
+        # 模板语法与 Runtime 构造使用同一套编译器；在配置阶段失败，报错点更接近调用方.
+        validate_format(self.fmt)
         try:
             datetime.datetime.now().strftime(self.date_fmt)
         except (TypeError, ValueError) as error:
@@ -408,7 +435,7 @@ class LoggerConfig:
         """低延迟可见性预设.
 
         Args:
-            name (str): logger 名, 默认 ``runlog``.
+            name (str): logger 名, 默认 ``run``.
             base_path (str | Path): 日志根目录.
             **overrides: 任意 `LoggerConfig` 字段覆盖.
 
@@ -438,7 +465,7 @@ class LoggerConfig:
         """审计级持久化预设.
 
         Args:
-            name (str): logger 名, 默认 ``runlog``.
+            name (str): logger 名, 默认 ``run``.
             base_path (str | Path): 日志根目录.
             **overrides: 任意 `LoggerConfig` 字段覆盖.
 
@@ -452,6 +479,68 @@ class LoggerConfig:
             "flush_each": True,
             "sync_on_flush": True,
             "sync_each_batch": True,
+        }
+        options.update(overrides)
+        return cls(**options)
+
+    @classmethod
+    def development(
+        cls,
+        name: str = DEFAULT_NAME,
+        *,
+        base_path: str | Path = "logs",
+        **overrides: Any,
+    ) -> LoggerConfig:
+        """本地开发预设：控制台 DEBUG、带颜色、不落盘.
+
+        适合交互式调试与会话型工具：错误立刻可见，不会在工作目录里堆日志.
+        需要同时写文件时显式传 ``files=True`` 或挂 ``sinks``.
+
+        Args:
+            name (str): logger 名, 默认 ``run``.
+            base_path (str | Path): 保留给覆盖后的文件落点.
+            **overrides: 任意 `LoggerConfig` 字段覆盖.
+
+        Returns:
+            LoggerConfig: 控制台调试配置.
+        """
+        options: dict[str, Any] = {
+            "base_path": base_path,
+            "name": name,
+            "level": "DEBUG",
+            "console": True,
+            "color": True,
+            "files": False,
+            "when": None,
+        }
+        options.update(overrides)
+        return cls(**options)
+
+    @classmethod
+    def testing(
+        cls,
+        name: str = DEFAULT_NAME,
+        **overrides: Any,
+    ) -> LoggerConfig:
+        """测试预设：`NullSink` 吞掉记录，不碰磁盘、不写控制台.
+
+        适合单元测试里替换生产配置；需要断言输出时显式挂一个自定义 sink
+        （``sinks=...``），不要用本预设去读文件.
+
+        Args:
+            name (str): logger 名, 默认 ``run``.
+            **overrides: 任意 `LoggerConfig` 字段覆盖.
+
+        Returns:
+            LoggerConfig: 无输出副作用的测试配置.
+        """
+        options: dict[str, Any] = {
+            "name": name,
+            "level": "DEBUG",
+            "console": False,
+            "files": False,
+            "when": None,
+            "sinks": (NullSink(),),
         }
         options.update(overrides)
         return cls(**options)
@@ -473,7 +562,8 @@ class LoggerConfig:
 
         默认使用原生 FileSink、按天轮转、保留 7 份和单实例锁，并使用服务名作为目录.
         默认不挂 Python ConsoleSink；需要控制台输出时显式传 ``console=True``.
-        输出路径为 `<base>/<service>/<service>.log` 与对应的 `_error.log`.
+        输出路径为 `<base>/<service>/<service>.log` 与对应的 `<service>_error.log`.
+        `json=True` 时自动使用 `DEFAULT_FORMAT`（JSON Lines 不使用文本模板）.
 
         Args:
             service (str): 服务名; 同时作为默认 logger 名与文件名.
@@ -505,6 +595,11 @@ class LoggerConfig:
             "instance_lock": True,
         }
         options.update(overrides)
+        # JSON Lines 忽略模板，但构造期要求 fmt 为 DEFAULT_FORMAT；
+        # 服务预设的模板只适用于文本模式，json=True 时自动切回默认模板，
+        # 而不是让 for_service(..., json=True) 必然失败.
+        if options.get("json") and options.get("fmt") == DEFAULT_SERVICE_FORMAT:
+            options["fmt"] = DEFAULT_FORMAT
         return cls(**options)
 
     @classmethod
@@ -518,6 +613,7 @@ class LoggerConfig:
         """按项目级目录契约生成配置.
 
         路径为 `<project_root>/output/logs/<service>/<service>.log`。
+        默认启用单实例锁，避免多个 worker 进程同时写同一文件。
         未显式给 `project_root` 时回退当前工作目录并发出 `RuntimeWarning`；生产环境
         应显式传入，避免启动方式变化导致落点漂移.
         `service` 不传时依次使用环境变量 `SERVICE_NAME`、默认 logger 名；
@@ -537,6 +633,7 @@ class LoggerConfig:
                 "project_root was not specified; falling back to the current working "
                 "directory. Production code should pass the project root explicitly",
                 RuntimeWarning,
+                # 这是标准库 warnings.warn 的关键字，不是本库参数；不能改成 stack_level.
                 stacklevel=2,
             )
             project_root = Path.cwd()
@@ -545,6 +642,9 @@ class LoggerConfig:
             "base_path": base_path,
             "name": resolved,
             "name_as_folder": True,
+            # 项目级目录同样可能被多个 worker 进程同时写入；默认启用单实例锁,
+            # 避免无锁追加导致行交错或撕裂.
+            "instance_lock": True,
         }
         options.update(overrides)
         return cls(**options)
@@ -575,7 +675,9 @@ class LoggerConfig:
             "console": False,
             "when": "D",
             "keep": DEFAULT_SERVICE_KEEP,
-            "flush_each": False,
+            # 生产预设不能以“崩溃时丢一批缓冲”换吞吐；批量写入仍然按批 flush，
+            # 需要更强持久性时再显式打开 sync_each_batch.
+            "flush_each": True,
             "file_buffer_size": 1 << 20,
             "queue_size": 1_000_000,
             "max_queued_bytes": 64 << 20,
@@ -595,6 +697,14 @@ class LoggerConfig:
         Raises:
             TypeError: `changes` 里有未知字段.
             ValueError: 覆盖后的字段非法.
+
+        Note:
+            这是浅拷贝：`sinks` 元组本身新建，但里面的 `Handler`/`Sink` 对象仍与
+            原配置共享。内置 sink 都有锁保护；自定义 sink 若同一实例交给多个
+            logger，必须自己保证线程安全.
+            关停契约也要注意：任意一个使用该 sink 的 logger 关停时都会调用它的
+            `close()`；内置 `FileSink` 会在下一次写入时惰性重开，自定义 sink
+            不保证具备这个能力. 因此不要跨 logger 共享有状态的自定义 sink 实例.
         """
         unknown = sorted(set(changes) - set(self.__dataclass_fields__))
         if unknown:
@@ -661,10 +771,13 @@ class LoggerConfig:
         """
         resolved = _resolve_name(name, self.name)
         _validate_component(resolved, "logger name")
-        return self.service_dir(resolved) / f"{resolved}{self.proc_suffix()}.log"
+        path = self.service_dir(resolved) / f"{resolved}{self.proc_suffix()}.log"
+        # 名字本身合法不代表加后缀后仍是合法文件名（255 字节上限）.
+        _validate_component(path.name, "log file name")
+        return path
 
     def lock_path(self, name: str | None = None) -> Path:
-        """单实例锁文件的路径.
+        """按默认文件布局推导的单实例锁文件路径.
 
         Args:
             name (str | None, optional): logger 名; 不传用配置里的默认名.
@@ -677,9 +790,16 @@ class LoggerConfig:
             点之后的部分当成后缀换掉, 名字里带点的 logger 会塌到同一个锁文件上
             (本项目在案号文件名上就踩过这个坑).锁名必须与日志文件名一一对应,
             否则两个不同的日志会被同一把锁误挡.
+
+            `instance_lock=True` 实际会锁住**所有已知文件落点**的相邻锁文件：
+            默认的常规/错误日志，以及 `sinks` 里的内置 `FileSink`. 本方法只返回
+            默认常规日志这一把，用于诊断/兼容；`files=False` 时返回的路径可能
+            并不在持锁集合里.
         """
         path = self.file_path(name)
-        return path.parent / (path.name + ".lock")
+        lock = path.parent / (path.name + ".lock")
+        _validate_component(lock.name, "instance lock file name")
+        return lock
 
     def error_file_path(self, name: str | None = None) -> Path:
         """错误日志文件路径.
@@ -703,7 +823,32 @@ class LoggerConfig:
             stem = f"error{self.proc_suffix()}"
         else:
             stem = f"{resolved}{self.proc_suffix()}_error"
-        return self.service_dir(resolved) / f"{stem}.log"
+        path = self.service_dir(resolved) / f"{stem}.log"
+        _validate_component(path.name, "error log file name")
+        return path
+
+
+def addLevelName(level: int, level_name: str) -> None:
+    """注册自定义级别名，与标准库共享同一张级别表.
+
+    Args:
+        level (int): 数值级别.
+        level_name (str): 级别名.
+
+    Returns:
+        None: 无返回值.
+    """
+    logging.addLevelName(level, level_name)
+
+
+def getLevelName(level: int | str) -> str:
+    """数值级别转名称，或名称转数值，语义与标准库一致."""
+    return logging.getLevelName(level)
+
+
+def getLevelNamesMapping() -> dict[str, int]:
+    """返回标准库当前的级别名到数值映射副本."""
+    return logging.getLevelNamesMapping()
 
 
 def resolve_level(level: str | int) -> int:
@@ -788,7 +933,7 @@ def _validate_component(value: str, what: str) -> None:
             f"{what} must not contain path separators, drive letters, or NUL: "
             f"{value!r}"
         )
-    # 控制字符在 Linux 文件名里合法, 但会破坏按行解析、Prometheus 标签与 Windows 文件名;
+    # 控制字符在 Linux 文件名里合法, 但会破坏按行解析与 Windows 文件名;
     # 拒绝它, 同一个配置才能跨平台一致.
     if any(ord(char) < 32 or ord(char) == 127 for char in text):
         raise ValueError(

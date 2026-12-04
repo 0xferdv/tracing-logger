@@ -147,6 +147,22 @@ class Rotation(ABC):
         """
         return True
 
+    def reanchor(self, started_at: float) -> None:
+        """活动文件被其他进程轮转后, 按新文件 mtime 重算时间边界.
+
+        Args:
+            started_at (float): 新活动文件的最后修改时间戳.
+
+        Returns:
+            None: 无返回值.
+
+        Note:
+            默认空实现: 只有持有绝对时间表的策略 (时间/组合) 需要重锚;
+            自定义策略可覆盖. 这与 `on_open` 的"只锚定一次"不同 ——
+            重锚只应发生在检测到文件身份变化时.
+        """
+        del started_at
+
     @abstractmethod
     def advance(self, now: float) -> None:
         """切完之后更新内部的时间安排(纯大小策略什么都不用做).
@@ -389,6 +405,10 @@ class TimeRotation(Rotation):
         self.utc = utc
         self.keep = keep
         self._anchored = False
+        # 显式 started_at 表示调用方要求固定边界（测试/迁移场景）;
+        # 原生 sink 不接受初始 rollover_at, 这类实例必须走 Python 实现,
+        # 否则 encoding/color 会悄悄改变边界计算.
+        self._explicit_start = started_at is not None
         self._step = self._step_seconds(when, interval)
         self._weekday = int(when[1]) if when.startswith("W") else None
         self._suffix = _WEEK_SUFFIX if self._weekday is not None else _SUFFIX_BY_WHEN[when]
@@ -418,6 +438,26 @@ class TimeRotation(Rotation):
             return
         self._anchored = True
         self.rollover_at = self.compute_rollover(started_at)
+
+    def reanchor(self, started_at: float) -> None:
+        """按新活动文件的 mtime 重算下一次边界(外部轮转后).
+
+        Args:
+            started_at (float): 新活动文件的最后修改时间戳; `<= 0` 表示不可用.
+
+        Note:
+            多进程写同一路径时, 输掉轮转竞争的进程只能看到 inode 变化;
+            不重锚会让 `rollover_at` 永久停在过去, 每批都重试并失败.
+            起点取"新文件 mtime 与当前时间中的较大者", 保证计划落在未来;
+            mtime 恰好落在边界上时再推一秒, 避免下一批立即触发.
+        """
+        now = time.time()
+        base = max(started_at, now) if started_at > 0 else now
+        next_at = self.compute_rollover(base)
+        if next_at <= now:
+            next_at = self.compute_rollover(now + 1.0)
+        self._anchored = True
+        self.rollover_at = next_at
 
     def archive_steps(self, file_path: Path) -> list[tuple[Path, Path]]:
         """归档到"间隔起点时间"对应的名字.
@@ -694,6 +734,18 @@ class _CompositeRotation(Rotation):
         for item in self.rotations:
             item.on_open(started_at)
 
+    def reanchor(self, started_at: float) -> None:
+        """外部轮转后把重锚转给所有子策略(大小策略是空操作).
+
+        Args:
+            started_at (float): 新活动文件的最后修改时间戳.
+
+        Returns:
+            None: 无返回值.
+        """
+        for item in self.rotations:
+            item.reanchor(started_at)
+
     def archive_steps(self, file_path: Path) -> list[tuple[Path, Path]]:
         """用触发者自己的命名规则.
 
@@ -721,7 +773,17 @@ class _CompositeRotation(Rotation):
             legacy_scan = getattr(item, "_legacy_scan", None)
             if callable(legacy_scan):
                 candidates.update(legacy_scan(file_path))
-        ordered = sorted(candidates, key=SizeRotation._mtime, reverse=True)
+
+        def logical_stamp(path: Path) -> float:
+            """时间戳命名按解析出的时刻排序; 解析失败(大小命名)退回 mtime."""
+            for item in self.rotations:
+                if isinstance(item, TimeRotation):
+                    moment = item._parse(path)
+                    if moment is not None:
+                        return moment
+            return SizeRotation._mtime(path)
+
+        ordered = sorted(candidates, key=logical_stamp, reverse=True)
         return ordered[self.keep :]
 
     def shifts_archives(self) -> bool:

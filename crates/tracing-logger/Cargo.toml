@@ -1,0 +1,92 @@
+[package]
+name = "tracing-logger"
+version = "0.1.1"
+edition = "2021"
+# PyO3 0.30 要求 Rust 1.85；纯 Rust 构建也统一以该版本为下限，避免 CI 与实际 wheel
+# 构建使用不同语言特性.
+rust-version = "1.85"
+description = "Pure Rust core, PyO3 bindings and tracing layer for tracing_logger"
+license = "MIT"
+
+[lib]
+name = "tracing_logger"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# 生产配置：Linux 默认尝试 io_uring；其他平台 feature 生效但依赖不编译.
+default = ["io-uring"]
+python = ["dep:pyo3"]
+tracing = ["dep:tracing", "dep:tracing-subscriber"]
+compression = ["compression-gzip", "compression-zstd", "compression-lz4"]
+compression-gzip = ["dep:flate2", "dep:rayon"]
+compression-zstd = ["dep:zstd"]
+compression-lz4 = ["dep:lz4_flex"]
+# Linux io_uring 文件写入后端；非 Linux 构建不会编译该依赖.
+io-uring = ["dep:io-uring"]
+
+[dependencies]
+arc-swap = "1.9.5"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+crossbeam-channel = "0.5.17"
+flate2 = { version = "1.1.11", optional = true }
+lz4_flex = { version = "0.14.2", optional = true }
+rayon = { version = "1.12", optional = true }
+smallvec = "1.16.2"
+zstd = { version = "0.14.5", features = ["zstdmt"], optional = true }
+
+pyo3 = { version = "0.30.1", features = ["abi3-py312"], optional = true }
+tracing = { version = "0.1.44", optional = true }
+tracing-subscriber = { version = "0.3.23", features = ["registry", "std"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { version = "0.7.17", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    # CreateFileW 的签名引用 SECURITY_ATTRIBUTES，windows-sys 把它门控在
+    # Win32_Security 下；不显式启用时，默认 feature 构建会缺符号.
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
+
+[dev-dependencies]
+criterion = "0.5"
+flate2 = "1.1.11"
+loom = "0.7.2"
+lz4_flex = "0.14.2"
+proptest = "1.6"
+zstd = { version = "0.14.5", features = ["zstdmt"] }
+
+[[bench]]
+name = "emit"
+harness = false
+
+[[example]]
+name = "bench"
+required-features = ["tracing"]
+
+[[example]]
+name = "basic"
+required-features = ["compression-gzip"]
+
+[profile.release]
+# 发布构建统一走 cargo build --release：全量 LTO + 单 codegen unit，
+# 用更长的编译时间换热路径的跨 crate 内联与更紧凑的代码布局.
+# strip 只移除发布产物的符号表，不改变运行时代码；Python 扩展由 maturin 再剥离一次.
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+debug-assertions = false
+incremental = false
+overflow-checks = false
+strip = "symbols"
+# 不启用 panic = "abort"：本 crate 同时是日志库和 Python 扩展，一次内部 panic
+# 不应终止宿主进程；保留 unwind 让 PyO3 把 panic 转成 Python 异常并计入失败统计.
+panic = "unwind"

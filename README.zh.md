@@ -161,16 +161,11 @@ log.log(30, "warning by number")
 | `name_as_folder` | `False` | logger 名作为独立子目录；`for_service()` 默认开启 |
 | `level` | `"INFO"` | 级别名或数值 |
 | `fmt` / `date_fmt` | `DEFAULT_FORMAT` / `"%Y-%m-%d %H:%M:%S"` | 行模板与时间格式 |
-| `encoding` / `encoding_errors` | `"utf-8"` / `"replace"` | 文件编码与不可编码字符策略 |
 | `console` / `files` | `False` / `True` | 输出 stderr / 创建日志文件 |
 | `queue_size` / `max_queued_bytes` | `65_536` / `None` | 条数与估算字节双预算 |
 | `overflow` / `rate_limit` | `"drop"` / `None` | 丢新或背压；每秒入队上限 |
-
-`overflow="drop"` 是默认值：队列满时丢弃记录，可通过 `dropped` / `drop_reasons`
-观察。审计或对账日志请使用 `overflow="block"` 或 `durable()` 预设。
 | `flush_each` / `file_buffer_size` | `True` / `64 KiB` | 每批 flush 与文件缓冲 |
 | `sync_on_flush` / `sync_each_batch` | `False` / `False` | 显式 flush fsync / 每批 fsync |
-| `encoding` / `encoding_errors` | `"utf-8"` / `"replace"` | 文件编码与不可编码字符策略 |
 | `when` / `interval` / `keep` | `"D"` / `1` / `3` | 时间轮转与归档保留份数 |
 | `max_bytes` | `None` | 单文件大小上限 |
 | `compression` | `None` | `"gzip"` / `"zstd"` / `"lz4"` |
@@ -194,10 +189,6 @@ config.lock_path()        # /var/log/app/billing.log.lock
 `name_as_folder=True` 时，布局变成 `<base>/<name>/<name>.log`；错误文件、锁文件和轮转
 归档都在该目录内。`proc_split=1/2` 时，文件名带进程标识或 pid，例如
 `billing_2048.log`、`billing_2048_error.log`。
-
-`flush_each=False` 会把记录留在 Python/OS 缓冲区；进程崩溃或 `os._exit()` 时，当前
-批次可能丢失。需要更强持久性时使用显式 `flush()`，或打开 `sync_on_flush` /
-`sync_each_batch`。
 
 项目级布局可以用 `for_project` 或 `production`：
 
@@ -230,7 +221,7 @@ ok = shutdown()            # 拒绝新记录 -> 排空 -> flush/close -> 收线�
 - `preload(("api", "worker"))` 在启动阶段一次装配多个 logger。
 - `flush()` 是队列屏障；`shutdown()` 幂等，`atexit` 会自动调用。两者都返回 `bool`。
 - `shutdown()` 之后，`get_logger()` 返回丢弃型门面。恢复时必须显式
-  `setup_logging(...)`。通过该门面写入不会抛异常，而是计入 `drop_reasons["shutdown"]`。
+  `setup_logging(...)`。
 - `dropped()` 返回进程级累计丢弃数；`log.dropped` 和 `health()["dropped"]` 使用同一
   份计数。
 - fork 子进程应重新 `setup_logging`，不要继承父进程的运行时。Windows 没有 fork。
@@ -251,9 +242,9 @@ if log.isEnabledFor(10):             # 拼复杂消息前先判断
 - `msg` 可以是任意对象：先 `str(msg)`，有 `args` 时执行 Python `%` 格式化。
 - `args` 延迟到调用线程的 emit 阶段才格式化，避免提前拼接字符串。
 - `exc_info` 支持 `True`、异常对象、三元组、`False` / `None`。
-- `exception()` 默认附栈，`traceback=False` 只去掉栈帧、保留异常类型和消息。
-  `error` / `critical` 在 `except` 内的自动补栈由 `auto_exc_info` 控制。
-- `%` 参数不匹配等格式化错误会抛回调用方，不再静默丢弃记录。
+- `exception()` 默认附栈，`traceback=False` 时不附栈。`error` / `critical` 在 `except`
+  内的自动补栈由 `auto_exc_info` 控制。
+- 格式化失败不会向业务抛异常：计入 `dropped()` 的 `format` 原因，并告警一次。
 
 默认行格式：
 
@@ -291,8 +282,6 @@ log.flush()
 - writer 内部合并窗口为 4096 条 / 4 MiB，减少 channel、锁和系统调用次数。
 - 入队阶段释放 GIL。同一线程混用直投时，直投前会先排空该线程缓冲，保持顺序。
 - 只支持 `overflow="drop"`。需要严格背压时，不要开启生产者批量。
-- 批量记录先放在线程本地缓冲；`os._exit`、`SIGKILL` 或崩溃可能丢失未刷新的缓冲。
-  一条都不能丢时使用 `flush()` 或直投路径。
 
 只需要计数、不需要输出时，用 `NullSink`：
 
@@ -369,13 +358,12 @@ LoggerConfig(
 LoggerConfig(
     base_path="logs",
     name="api",
-    json=True,   # 单行 JSON Lines；自定义 fmt 会被拒绝
+    json=True,   # 单行 JSON Lines；fmt 被忽略
 )
 ```
 
 JSON 字段包括 `schema/time/level/logger/pid/thread/message`，可选
-`file/line/module_chain/exception/exception_type/exception_message`。`json=True` 不能和颜色选项或自定义 `fmt` 同时使用。
-`time` 与文本 `asctime` 使用同一个本地时区。文本模板支持
+`file/line/module_chain/exception`。`json=True` 不能和颜色选项同时使用。文本模板支持
 `asctime`、`msecs`、`process`、`thread`、`module_chain`、`lineno`、`levelname`、
 `message` 等字段；未知字段或转换符会在装配时抛出 `ValueError`。
 
@@ -566,7 +554,15 @@ python -m pytest python/tests -q
 
 ## 📈 Star History
 
-[![Star History Chart](https://api.star-history.com/svg?repos=0xferdv/tracing-logger&type=Date)](https://star-history.com/#0xferdv/tracing-logger&Date)
+<p align="center">
+  <a href="https://star-history.com/#0xferdv/tracing-logger&Date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=0xferdv/tracing-logger&type=Date&theme=dark" />
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=0xferdv/tracing-logger&type=Date" />
+      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=0xferdv/tracing-logger&type=Date" />
+    </picture>
+  </a>
+</p>
 
 ## 📄 许可证
 
