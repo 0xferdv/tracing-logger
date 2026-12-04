@@ -112,6 +112,34 @@ def test_flush_then_close_then_reopen(tmp_path, backend):
     assert path.read_text(encoding="utf-8").splitlines() == ["first", "second"]
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_MEMLOCK is a Linux interface")
+def test_failed_uring_setup_falls_back_to_append(tmp_path):
+    """io_uring 注册固定缓冲失败时，退回 buffered 必须保留 O_APPEND.
+
+    回归：`UringWriter::new` 曾在 register_buffers 之前清除共享 open file
+    description 的 O_APPEND；注册因 memlock 失败后 BufWriter 从位置 0 写入，
+    覆盖已有记录.
+    2 MiB 限额足够创建 ring、不足以注册 4 MiB 固定缓冲，可稳定触发该回退.
+    """
+    import resource
+
+    path = tmp_path / "fallback-append.log"
+    path.write_text("first\n", encoding="utf-8")
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+        resource.setrlimit(resource.RLIMIT_MEMLOCK, (2 * 1024 * 1024, hard))
+    except (OSError, ValueError):
+        pytest.skip("cannot lower RLIMIT_MEMLOCK in this environment")
+    try:
+        sink = tl.FileSink(path, flush_each=False)
+        sink.write("second")
+        sink.close()
+    finally:
+        resource.setrlimit(resource.RLIMIT_MEMLOCK, (soft, hard))
+
+    assert path.read_text(encoding="utf-8").splitlines() == ["first", "second"]
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_unopenable_path_raises_instead_of_dropping(tmp_path, backend):
     """路径不可打开时必须抛 OSError，而不是静默丢弃；上层据此触发 stderr 兜底."""

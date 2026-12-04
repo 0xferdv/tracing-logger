@@ -780,6 +780,10 @@ impl FileSinkInner {
                 ));
             }
         }
+        // io_uring 初始化会清除共享描述符的 O_APPEND；无论失败发生在哪个阶段，
+        // 退回 BufWriter 前都必须恢复追加语义，否则会从位置 0 覆盖已有日志.
+        #[cfg(unix)]
+        ensure_append(&file)?;
         Ok(WriterBackend::Buffered(BufWriter::with_capacity(
             self.buffer_size.max(1024),
             file,
@@ -1577,6 +1581,30 @@ impl IoBackend {
     pub const fn uring_supported() -> bool {
         cfg!(all(target_os = "linux", feature = "io-uring"))
     }
+}
+
+/// 保证 buffered 后端拿到的句柄带 `O_APPEND`.
+///
+/// 参数：`file` 是即将交给 `BufWriter` 的日志句柄.
+/// 错误：读取或设置 open file description 标志失败.
+/// 原因：io_uring 初始化会清除共享描述符的 `O_APPEND`，任何后续回退都必须
+/// 恢复追加语义；设置失败时宁可报错，也不能让 `BufWriter` 从位置 0 覆盖记录.
+#[cfg(unix)]
+fn ensure_append(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY：fd 在调用期间有效；fcntl 只读取/设置标志，不涉及 Rust 内存.
+    unsafe {
+        let fd = file.as_raw_fd();
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if flags & libc::O_APPEND == 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_APPEND) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// 当前活动文件的写后端.

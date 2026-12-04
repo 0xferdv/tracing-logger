@@ -6,6 +6,8 @@
 //! 安全边界：槽位缓冲由 `UringWriter` 持有，pending 期间不释放/复用；ring 先于缓冲
 //! 销毁，保证 `register_buffers` 的地址在注册期间有效.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
@@ -18,6 +20,14 @@ const RING_ENTRIES: u32 = 16;
 const SLOT_COUNT: usize = 4;
 /// 单槽字节数；4 × 1 MiB 覆盖一整批.
 const SLOT_BYTES: usize = 1024 * 1024;
+
+// 测试注入：模拟固定缓冲注册失败，验证失败路径不会改动 `O_APPEND`.
+//
+// 用线程本地标志，避免与同一测试进程里并行运行的 sink 用例互相干扰.
+#[cfg(test)]
+thread_local! {
+    static FAIL_REGISTRATION: Cell<bool> = const { Cell::new(false) };
+}
 
 struct Slot {
     buffer: Box<[u8]>,
@@ -42,24 +52,13 @@ impl UringWriter {
     ///
     /// 参数：`file` 是已打开的活动日志文件.
     /// 返回值：持有独立 fd、4 个固定槽位的写入器.
-    /// 错误：fd 克隆、ring 初始化或固定缓冲注册失败.
+    /// 错误：fd 克隆、ring 初始化或固定缓冲注册失败；失败时不会改动
+    /// `file` 的 `O_APPEND`，调用方可安全退回 buffered.
     /// 原因：显式 offset 写入要求文件独占；第二个写入者会从同一长度开始覆盖.
     pub fn new(file: &File) -> io::Result<Self> {
         let file = file.try_clone()?;
         let offset = file.metadata()?.len();
         let ring = IoUring::new(RING_ENTRIES)?;
-        // 显式 offset 写入必须从现有文件末尾开始；清除 O_APPEND，避免内核忽略 offset.
-        // SAFETY：fd 有效；fcntl 只读取/设置 open file description 标志.
-        unsafe {
-            let fd = file.as_raw_fd();
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            if flags < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_APPEND) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
         let slots: Vec<Slot> = (0..SLOT_COUNT)
             .map(|_| Slot {
                 buffer: vec![0u8; SLOT_BYTES].into_boxed_slice(),
@@ -74,9 +73,33 @@ impl UringWriter {
                 iov_len: slot.buffer.len(),
             })
             .collect();
+        // 测试注入点：在真实注册之前失败，锁住“注册失败不得清除 O_APPEND”的顺序.
+        #[cfg(test)]
+        if FAIL_REGISTRATION.with(|flag| flag.replace(false)) {
+            return Err(io::Error::other(
+                "injected io_uring buffer registration failure",
+            ));
+        }
         // SAFETY：槽位缓冲由 UringWriter 持有；ring 先于 slots 销毁，注册地址有效.
         unsafe {
             ring.submitter().register_buffers(&iovecs)?;
+        }
+        // 所有可能失败的初始化完成后再清除 O_APPEND；显式 offset 写入要求内核
+        // 不忽略 offset.
+        // 原因：fcntl 修改的是共享的 open file description.若在
+        // register_buffers 之前清除，注册失败（例如 CI 上 memlock 紧张）后
+        // Auto 后端会复用同一个描述符退回 BufWriter，而它已失去 O_APPEND，
+        // 会从位置 0 写入并覆盖已有日志.
+        // SAFETY：fd 有效；fcntl 只读取/设置 open file description 标志.
+        unsafe {
+            let fd = file.as_raw_fd();
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_APPEND) < 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
         Ok(Self {
             ring,
@@ -297,5 +320,59 @@ impl UringWriter {
 impl Drop for UringWriter {
     fn drop(&mut self) {
         let _ = self.drain();
+        // 固定缓冲按 RLIMIT_MEMLOCK 记账；ring 退出可能延迟回收，若下一次
+        // open 紧接着申请 4 MiB，默认 8 MiB 限额下注册会失败并退化为 buffered.
+        // 显式注销让页在本次关闭时就解锁，而不是等内核异步释放 ring 上下文.
+        let _ = self.ring.submitter().unregister_buffers();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    /// 生成单次用例独占的临时文件路径.
+    fn temp_path() -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "tracing-uring-append-{}-{nanos}.log",
+            std::process::id()
+        ))
+    }
+
+    /// 注册失败后必须保留 O_APPEND，供 buffered 回退继续追加.
+    #[test]
+    fn registration_failure_keeps_append_flag() {
+        let path = temp_path();
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .expect("open append file");
+        file.write_all(b"existing\n").expect("seed file");
+
+        FAIL_REGISTRATION.with(|flag| flag.set(true));
+        let result = UringWriter::new(&file);
+        FAIL_REGISTRATION.with(|flag| flag.set(false));
+        assert!(result.is_err(), "injected registration must fail");
+
+        // SAFETY：fd 来自仍然存活的 file；fcntl 只读取标志.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0, "F_GETFL failed: {}", io::Error::last_os_error());
+        assert_ne!(
+            flags & libc::O_APPEND,
+            0,
+            "failed io_uring setup must leave O_APPEND set for the buffered fallback"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
