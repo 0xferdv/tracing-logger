@@ -1,6 +1,6 @@
 [package]
 name = "tracing-logger"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 # PyO3 0.30 要求 Rust 1.85；纯 Rust 构建也统一以该版本为下限，避免 CI 与实际 wheel
 # 构建使用不同语言特性.
