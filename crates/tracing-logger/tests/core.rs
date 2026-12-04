@@ -304,6 +304,21 @@ fn sink_rotates_compresses_and_keeps_every_record() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// 判断 io_uring 失败是否来自宿主环境限制.
+///
+/// 参数：`error` 是 io_uring 初始化或提交返回的错误.
+/// 返回：ENOMEM/EPERM/Unsupported 等受限 CI 沙箱常见错误为 true.
+/// 原因：强制 `Uring` 的后端是懒打开的，`uring_setup` 可能到第一次
+/// `write` 才执行；测试不能把沙箱限制当成实现回归.
+fn io_uring_environment_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::OutOfMemory
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::Unsupported
+    )
+}
+
 #[test]
 fn io_uring_backend_rotates_and_keeps_every_record() {
     // 只在 Linux 上实际执行；其他平台的强制 io_uring 会在创建时被拒绝.
@@ -328,10 +343,30 @@ fn io_uring_backend_rotates_and_keeps_every_record() {
         let _ = fs::remove_dir_all(&dir);
         return;
     };
+    let mut restricted = false;
     for index in 0..100 {
-        sink.write(&format!("uring-{index:03}")).unwrap();
+        match sink.write(&format!("uring-{index:03}")) {
+            Ok(()) => {}
+            Err(error) if io_uring_environment_error(&error) => {
+                restricted = true;
+                break;
+            }
+            Err(error) => panic!("unexpected io_uring write error: {error}"),
+        }
     }
-    sink.flush().unwrap();
+    if restricted {
+        sink.close();
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
+    if let Err(error) = sink.flush() {
+        if io_uring_environment_error(&error) {
+            sink.close();
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        panic!("unexpected io_uring flush error: {error}");
+    }
     sink.close();
 
     let mut total = 0usize;
