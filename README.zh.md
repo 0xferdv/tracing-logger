@@ -1,16 +1,21 @@
 <h1 align="center">tracing-logger</h1>
 
-<p align="center">高性能 Python 日志框架 · 有界队列 · 轮转 · 压缩 · 异步 · 指标</p>
+<p align="center">高性能 Python 日志框架 · 有界队列 · 轮转 · 压缩 · 异步 · 健康指标</p>
 
 <p align="center">
   <a href="https://www.python.org/">
     <img src="https://img.shields.io/badge/Python-%3E%3D3.12-blue.svg" alt="Python >= 3.12">
   </a>
+  <a href="https://pypi.org/project/tracing-logger/">
+    <img src="https://img.shields.io/pypi/v/tracing-logger.svg" alt="PyPI version">
+  </a>
+  <a href="https://github.com/0xferdv/tracing-logger/actions/workflows/ci.yml">
+    <img src="https://github.com/0xferdv/tracing-logger/actions/workflows/ci.yml/badge.svg" alt="CI">
+  </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT">
   </a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey.svg" alt="Platform">
-  <img src="https://img.shields.io/badge/version-0.1.2-blue.svg" alt="Version 0.1.2">
   <img src="https://img.shields.io/badge/abi3-py312-blue.svg" alt="abi3-py312">
 </p>
 
@@ -19,12 +24,12 @@
 </p>
 
 Python 日志通常在业务线程中完成格式化并同步写 handler，慢 handler 会直接拖慢调用线程。
-tracing-logger 把记录交给有界队列和独立 writer，文件 I/O、轮转、压缩和指标都在后台
+tracing-logger 把记录交给有界队列和独立 writer，文件 I/O、轮转、压缩和健康计数都在后台
 完成。
 
 核心路径由 abi3 原生扩展实现，并保留常用调用方式：`LoggerConfig`、`getLogger`、
-`info`/`exception`、异步 `a*`、`catch`/`acatch` 和 Prometheus 指标。单线程实测中，
-逐条路径约 100–120 万条/秒，`fmt="%(message)s"` 的内部批量路径约 210–230 万条/秒；
+`info`/`exception`、异步 `a*`、`catch`/`acatch` 和健康快照。单线程实测中，
+逐条路径约 100 万条/秒，`fmt="%(message)s"` 的内部批量路径约 220 万条/秒；
 业务线程只做格式化和入队，不打开文件，也不拿全局锁。
 
 ## ✨ 核心特性
@@ -33,32 +38,51 @@ tracing-logger 把记录交给有界队列和独立 writer，文件 I/O、轮转
   `debug` / `info` / `warning` / `error` / `critical` / `exception`。级别名和数值都可用。
 - **生产者不碰磁盘**：`log.info()` 只做级别过滤、caller 捕获、`%` 格式化和入队。
   每个 logger 默认有一条有界队列和一个 writer 线程。
-- **有界队列**：`queue_size` 限制条数，`max_queued_bytes` 限制估算字节。
-  `overflow="drop"` 丢新并计数，`overflow="block"` 背压；`rate_limit` 限制每秒入队数。
+- **有界队列、不静默丢弃**：`queue_size` 限制条数，`max_queued_bytes` 限制估算字节。
+  预算用满时生产者会等待（释放 GIL），直到 writer 追上；`rate_limit` 也用背压限速。
+  不会为了腾空间而丢弃记录。
 - **内部批量**：公共 API 始终是 `log.info` / `log.warning` / `log.error`。
   `log_batch=True` 只是 `log.info` 的关键字参数，默认关闭，不暴露单独的批量方法。
 - **轮转与压缩**：支持按时间（`S/M/H/D/MIDNIGHT/W*`）或按大小轮转。
   gzip、zstd、lz4 在后台线程流式压缩归档。
-- **异步**：`ainfo`、`aflush`、`asetup_logging`、`ashutdown`。
-  `overflow="block"` 时，可能阻塞的入队交给 `asyncio.to_thread`，不堵事件循环。
+- **异步**：`ainfo`、`aflush`、`asetup_logging`、`ashutdown`。每次异步发送都交给
+  有界 executor；队列满时背压等待，不堵事件循环，也不会占满 asyncio 默认线程池。
 - **JSON 与 traceback**：`json=True` 输出 JSON Lines；`exception()` 自动带上当前
   traceback，控制台和文件都保留物理换行。
-- **可观测性与安全**：`health()`、Prometheus 文本、JSON 快照；单实例锁、多进程文件名
-  隔离、Unix `0600`、默认 `O_NOFOLLOW`。包内没有网络客户端或遥测。
+- **可观测性与安全**：`health()` 提供队列、writer、投递和失败计数；单实例锁、
+  多进程文件名隔离、Unix `0600`、默认 `O_NOFOLLOW`。包内没有网络客户端或遥测。
 
 ## 🚀 快速开始
 
 ### 环境要求
 
 - Python 3.12+。wheel 使用 `abi3-py312`，一个平台的轮子可覆盖 CPython 3.12 / 3.13 / 3.14。
-- Windows x64、Linux x86_64 和 aarch64（manylinux_2_28）。
-- 运行 wheel 不需要编译器和额外 Python 包；压缩 codec 已编进扩展。
-- 只有非 UTF-8 编码或自定义 `Rotation` 的 Python 回退落点，在压缩时才需要
-  `zstandard` / `lz4`。gzip 已内置。
+- Windows x64 与 Linux x86_64 wheel 由 CI 覆盖；Linux aarch64 为 manylinux_2_28 交叉构建。
+- 原生扩展运行时不依赖编译器和额外 Python 包；gzip、zstd、lz4 已编进扩展，
+  Python 回退落点同样走原生压缩器。`zstandard` / `lz4` 只在测试里用于解压校验。
 
 ### 安装
 
-从 [GitHub Releases](https://github.com/0xferdv/tracing-logger/releases/tag/v0.1.2)
+已发布到 [PyPI](https://pypi.org/project/tracing-logger/)：
+
+```bash
+# 最新 0.1.x
+pip install tracing-logger
+
+# 固定版本
+pip install tracing-logger==0.1.2
+```
+
+`pip` 会按平台选择 Windows x64、Linux x86_64 或 Linux aarch64（glibc >= 2.28）的轮子。
+安装后可验证：
+
+```python
+import tracing_logger
+print(tracing_logger.__version__)  # 0.1.2
+```
+
+离线或固定轮子安装，可从
+[GitHub Releases](https://github.com/0xferdv/tracing-logger/releases/tag/v0.1.2)
 下载对应平台的 abi3 轮子：
 
 ```bash
@@ -75,7 +99,9 @@ pip install tracing_logger-0.1.2-cp312-abi3-manylinux_2_28_aarch64.whl
 ### 最小示例
 
 `basicConfig` 和 `getLogger` 是主要入口；`getLogger` 是 `get_logger` 的别名，
-`basicConfig` 与 `setup_logging` 共享同一套配置和注册表。
+`basicConfig` 与 `setup_logging` 共享同一套配置和注册表。`basicConfig()` 也接受
+标准库风格关键字（`file_name`、`level`、`format`、`stream`、`handlers`）；
+`file_mode` 只能是 `"a"`，`style` 只能是 `"%"`。
 
 ```python
 from tracing_logger import LoggerConfig, basicConfig, getLogger, flush, shutdown
@@ -112,8 +138,8 @@ logs/billing.log        # < ERROR
 logs/billing_error.log  # >= ERROR
 ```
 
-默认 logger 名是 `runlog` 时，错误文件叫 `error.log`。文件懒打开：创建配置和 logger
-不会碰磁盘，第一次写入时才创建目录和文件。
+默认 logger 名是 `run` 时，错误文件叫 `error.log`。`console=True` 时记录也会写到
+stderr。文件懒打开：创建配置和 logger 不会碰磁盘，第一次写入时才创建目录和文件。
 
 ### 日常调用
 
@@ -144,7 +170,7 @@ log.log(30, "warning by number")
 - **启动预热**：已知服务名在 startup 阶段调用 `preload(("api", "worker"))`，避免
   第一批请求承担 runtime 和 writer 的初始化延迟。
 - **审计日志**：使用 `LoggerConfig.durable(...)`，或打开 `sync_on_flush` /
-  `sync_each_batch`，同时监控 `health()["drop_reasons"]`。
+  `sync_each_batch`，同时监控 `health()["lost"]`、`write_failures` 和 `pending`。
 
 ## 📚 使用指南
 
@@ -157,13 +183,15 @@ log.log(30, "warning by number")
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
-| `base_path` / `name` | `"logs"` / `"runlog"` | 日志根目录与 logger 名 |
+| `base_path` / `name` | `"logs"` / `"run"` | 日志根目录与 logger 名 |
 | `name_as_folder` | `False` | logger 名作为独立子目录；`for_service()` 默认开启 |
 | `level` | `"INFO"` | 级别名或数值 |
 | `fmt` / `date_fmt` | `DEFAULT_FORMAT` / `"%Y-%m-%d %H:%M:%S"` | 行模板与时间格式 |
+| `encoding` / `encoding_errors` | `"utf-8"` / `"backslashreplace"` | 文本编码与错误策略 |
 | `console` / `files` | `False` / `True` | 输出 stderr / 创建日志文件 |
+| `color` | `None` | 控制台 ANSI 颜色；文件内不写颜色 |
 | `queue_size` / `max_queued_bytes` | `65_536` / `None` | 条数与估算字节双预算 |
-| `overflow` / `rate_limit` | `"drop"` / `None` | 丢新或背压；每秒入队上限 |
+| `rate_limit` | `None` | 每秒接收上限；通过背压限速，不丢记录 |
 | `flush_each` / `file_buffer_size` | `True` / `64 KiB` | 每批 flush 与文件缓冲 |
 | `sync_on_flush` / `sync_each_batch` | `False` / `False` | 显式 flush fsync / 每批 fsync |
 | `when` / `interval` / `keep` | `"D"` / `1` / `3` | 时间轮转与归档保留份数 |
@@ -204,7 +232,7 @@ production = LoggerConfig.production("api", project_root="/srv/app")
 
 ```python
 from tracing_logger import LoggerConfig, get_logger, get_service_logger
-from tracing_logger import setup_logging, flush, shutdown, dropped
+from tracing_logger import setup_logging, flush, shutdown
 
 setup_logging(LoggerConfig.for_service("api", base_path="/var/log/app"))
 log = get_logger("api")
@@ -215,16 +243,17 @@ flush()                    # 队列屏障，不关停
 ok = shutdown()            # 拒绝新记录 -> 排空 -> flush/close -> 收线程
 ```
 
-- `setup_logging` 是幂等的。换配置用 `setup_logging(config, force=True)`。重建期间，
-  `get_logger()` 返回只丢弃写入的门面。
+- `setup_logging` 是幂等的。换配置用 `setup_logging(config, force=True)`。重建期间
+  并发调用的 `get_logger()` 会等待重建完成，再拿到正常 logger。
 - `get_logger(name)` 对同名 logger 返回同一个原生门面；已经装配后，再传不同配置不会重建。
 - `preload(("api", "worker"))` 在启动阶段一次装配多个 logger。
 - `flush()` 是队列屏障；`shutdown()` 幂等，`atexit` 会自动调用。两者都返回 `bool`。
-- `shutdown()` 之后，`get_logger()` 返回丢弃型门面。恢复时必须显式
+- `shutdown()` 之后，`get_logger()` 返回写 stderr 的兜底门面。恢复时必须显式
   `setup_logging(...)`。
-- `dropped()` 返回进程级累计丢弃数；`log.dropped` 和 `health()["dropped"]` 使用同一
-  份计数。
-- fork 子进程应重新 `setup_logging`，不要继承父进程的运行时。Windows 没有 fork。
+- `health()["lost"]` 是单个 logger 的丢失计数；`accepted`、`delivered`、`pending`
+  用来对账。健康状态下 `lost == 0`。
+- fork 后 atfork 钩子会丢弃继承的写线程；子进程再次 `get_logger()` 会按父进程配置
+  重建。不要复用父进程的运行时。Windows 没有 fork。
 
 ### 同步格式与 traceback
 
@@ -242,9 +271,12 @@ if log.isEnabledFor(10):             # 拼复杂消息前先判断
 - `msg` 可以是任意对象：先 `str(msg)`，有 `args` 时执行 Python `%` 格式化。
 - `args` 延迟到调用线程的 emit 阶段才格式化，避免提前拼接字符串。
 - `exc_info` 支持 `True`、异常对象、三元组、`False` / `None`。
-- `exception()` 默认附栈，`traceback=False` 时不附栈。`error` / `critical` 在 `except`
+- `exception()` 默认附栈；单条可用 `exc_info=False` 关闭，logger 级默认由
+  `LoggerConfig(traceback=False)` 控制。`error` / `critical` 在 `except`
   内的自动补栈由 `auto_exc_info` 控制。
-- 格式化失败不会向业务抛异常：计入 `dropped()` 的 `format` 原因，并告警一次。
+- 渲染失败不会向业务抛异常：计入 `health()["format_failures"]`，向 stderr 写一条
+  诊断，该条记录不投递。`extra` 字段非法会把 `ValueError` 抛回调用方，同时累计
+  `format_failures`。
 
 默认行格式：
 
@@ -281,7 +313,8 @@ log.flush()
   `producer_flush_interval_ms` 后，一次入队。
 - writer 内部合并窗口为 4096 条 / 4 MiB，减少 channel、锁和系统调用次数。
 - 入队阶段释放 GIL。同一线程混用直投时，直投前会先排空该线程缓冲，保持顺序。
-- 只支持 `overflow="drop"`。需要严格背压时，不要开启生产者批量。
+- 批量路径同样不丢记录：队列或字节预算满时，执行 flush 的生产者会等待（释放 GIL）
+  直到 writer 追上。用 `queue_size` / `max_queued_bytes` 限制内存。
 
 只需要计数、不需要输出时，用 `NullSink`：
 
@@ -318,10 +351,12 @@ async def main():
 asyncio.run(main())
 ```
 
-- 异步方法返回 awaitable；没有 await 时，不写出内容，也不构造记录。
+- 异步方法返回 awaitable；没有 await 时不写出内容，待处理记录会被丢弃并计入
+  `health()["async_cancelled"]`。
 - 调用时捕获调用方位置和 `exc_info`，await 时渲染。
-- `overflow="drop"` 时入队非阻塞。`overflow="block"` 时，队列满会把入队交给
-  `asyncio.to_thread`，不堵事件循环。
+- 每次异步发送都交给有界 executor；队列满时背压等待，不堵事件循环，也不会
+  饿死 `aflush`/`ashutdown`。全局 logger 共享一个进程级 executor，显式 `Runtime`
+  实例使用私有的有界 executor。
 - FastAPI / aiohttp 里可以直接 `await log.ainfo(...)`，不需要 `run_in_executor`。
 - 不要在自定义 `Sink` 内调用 `aflush` / `flush` / `shutdown`，这些控制调用会等待 writer。
 
@@ -358,14 +393,15 @@ LoggerConfig(
 LoggerConfig(
     base_path="logs",
     name="api",
-    json=True,   # 单行 JSON Lines；fmt 被忽略
+    json=True,   # 单行 JSON Lines；需保持默认 fmt
 )
 ```
 
 JSON 字段包括 `schema/time/level/logger/pid/thread/message`，可选
-`file/line/module_chain/exception`。`json=True` 不能和颜色选项同时使用。文本模板支持
-`asctime`、`msecs`、`process`、`thread`、`module_chain`、`lineno`、`levelname`、
-`message` 等字段；未知字段或转换符会在装配时抛出 `ValueError`。
+`file/line/module_chain/exception`。`json=True` 要求保持默认 `fmt`，也不能和颜色选项
+同时配置，否则构造时抛出 `ValueError`。文本模板支持 `asctime`、`msecs`、`process`、
+`thread`、`module_chain`、`lineno`、`levelname`、`message` 等字段；未知字段或转换符
+会在装配时抛出 `ValueError`。
 
 自定义 sink 只需要 `matches` / `write` / `flush` / `close`。实现可选的块协议后，
 writer 会把同一级别的多条记录合并成一个多行字符串：
@@ -440,36 +476,41 @@ async def fetch(url):
 只捕获 `Exception`。`default` 是无自定义 handler 时的返回值；`reraise=True` 记录后
 继续抛出。同步 `catch` 的 handler 不能返回 awaitable，异步场景用 `acatch`。
 
-### 健康检查与指标
+### 健康检查与运行时视图
 
 ```python
 health = log.health()
-print(health["pending"], health["dropped"], health["drop_reasons"])
+print(health["pending"], health["lost"], health["format_failures"])
 
-from tracing_logger import prometheus, snapshot
+from tracing_logger import get_handlers, loggers
 
-text = prometheus()   # Prometheus 文本，可直接作为 /metrics 响应
-data = snapshot()     # {"dropped_total": int, "loggers": [health, ...]}
+for logger in loggers():          # 注册表快照；不会创建新 logger
+    stats = logger.health()
+    print(logger.name, stats["accepted"], stats["delivered"], stats["lost"])
+
+handlers = get_handlers("api")    # handler 快照；不会创建 logger
 ```
 
 常用键：
 
 | 键 | 说明 |
 |---|---|
-| `alive` | 所有 writer 是否存活 |
-| `pending` / `buffered` | 队列中未写出的条数 / 生产者本地缓冲条数 |
-| `queued_records` / `queued_bytes` | 队列 + writer 在途批次预算 |
-| `dropped` / `drop_reasons` | 总丢弃数 / 按原因拆分 |
-| `emitted` / `by_level` | 已入队记录数 / 按级别统计 |
+| `alive` / `restarts` | writer 是否存活 / panic 后的重启次数 |
+| `pending` / `buffered` | 队列待处理条数 / 生产者批缓冲条数 |
+| `queued_records` / `queued_bytes` | 当前队列 + 在途预算；`peak_*` 为高水位 |
+| `queue_capacity` / `queue_byte_capacity` | 生效的条数与字节上限；`max_queued_bytes=None` 时按 `queue_size × 256` 推导（默认 16 MiB） |
+| `accepted` / `delivered` / `filtered` / `lost` | 投递对账；健康时 `lost` 为 `0` |
+| `emitted` / `by_level` | 已入队条数 / 按级别统计 |
 | `write_failures` / `flush_failures` / `close_failures` | 落点失败计数 |
-| `restarts` / `rollovers` | writer 重启 / 文件轮转次数 |
-| `handler_stats` | 每个 handler 的 `name/kind/native/writes/errors` |
+| `format_failures` / `async_cancelled` | 渲染/`extra` 失败 / 未 await 的异步记录 |
+| `fallback_writes` / `sink_partial_failures` | stderr 兜底 / 部分落点失败的批次 |
+| `rollovers` | 所有 handler 的轮转次数之和 |
+| `handler_stats` | 每个 handler 的 `name`、`kind`、`native`、`writes`、`errors`、`flush_errors`、`close_errors`、`io_backend` |
+| `workers` | 每个 writer 的 `name`、`active`、`pending`、`buffered`、`alive` |
 
-`drop_reasons` 的键包括 `overload`、`write_error`、`shutdown`、`no_handler`、
-`format`、`worker_dead`、`reentrant`、`rate_limited`、`oversize`。Prometheus 指标族包括
-`tracing_logger_dropped_total`、`tracing_logger_emitted_total`、
-`tracing_logger_pending`、`tracing_logger_queued_bytes` 和
-`tracing_logger_handler_writes_total`。
+`handler_stats[*].io_backend` 的取值为 `unopened`、`buffered`、`io_uring`、`iocp`、
+`python` 或 `null`。开启 `isolate_python_sinks` 时，`accepted` / `delivered` / `lost`
+按写线程组分别统计，同一条记录可能同时出现在两组里。
 
 ### 多进程与单实例锁
 
@@ -489,7 +530,8 @@ LoggerConfig(
   占用时抛出 `InstanceLockedError`。
 - 多进程写同一目录：用 `proc_split=1/2` 让文件名和锁名不同，或给每个进程独立目录。
 - 不同 logger 名解析到同一日志文件时，会在装配期拒绝（Windows 大小写折叠也算）。
-- fork 子进程应重新 `setup_logging`，不要继承父进程的运行时。
+- fork 后 atfork 钩子会丢弃继承的写线程；子进程 `get_logger()` 会按父进程配置重建。
+  不要复用父进程的运行时。
 
 ## ⚡ 性能
 
@@ -505,10 +547,12 @@ LoggerConfig(
 | `log.info` + `log_batch=True` + `fmt="%(message)s"` | 约 2.1–2.3M 条/秒 |
 | `await log.ainfo(...)` + `fmt="%(message)s"` | 约 1.0–1.1M 条/秒 |
 
-- **200 MB/s 是字节吞吐**。内部批量引擎 + `FileSink` 已能超过这个量级；逐条路径约
-  1.1M 条/秒 × 180B ≈ 200MB/s。持久化带宽要按磁盘和 `sync_on_flush` 单独规划。
-- **200 万/s 是逐条记录吞吐**。`fmt="%(message)s"` + `log_batch=True` 已达到。
-- **2 亿条/秒不是单机 Python 逐条调用的现实目标**。这个量级必须按块或字节批处理。
+- 逐条路径处理约 180 字节的记录时约 1.1M 条/秒，约 200 MB/s；内部批量引擎加上
+  `FileSink` 可以超过这个字节速率。
+- 200 万条/秒需要 `fmt="%(message)s"` 加 `log_batch=True`。
+- 2 亿条/秒不是单机 Python 逐条调用的现实目标；这个量级必须按块或字节批处理。
+
+以上数字是指示性的；CPU 型号、热降频和 logger 布局会造成约 ±20% 的波动。
 
 Linux 构建默认包含 `io-uring` feature。文件 sink 首次打开时自动尝试 io_uring；
 Windows 自动尝试 Overlapped + IOCP；内核或系统调用不可用时回退 `BufWriter`。
@@ -526,23 +570,49 @@ Windows 自动尝试 Overlapped + IOCP；内核或系统调用不可用时回退
 | `python/tracing_logger/sink.py` | `FileSink` / `ConsoleSink` |
 | `python/tracing_logger/rotation.py` | 时间轮转和大小轮转策略 |
 | `python/tracing_logger/catch.py` | `catch` / `acatch` 装饰器 |
-| `python/tracing_logger/metrics.py` | Prometheus 文本和 JSON 快照 |
+| `python/tracing_logger/lock.py` | 单实例锁与跨进程文件锁 |
+| `python/tracing_logger/runtime.py` | 显式 `Runtime` API |
+| `python/tracing_logger/adapter.py` | `logging.LoggerAdapter` 风格适配器 |
 | `python/tests/` | 快速路径和行为回归测试 |
+| `crates/tracing-logger/src/lib.rs` | Rust 运行时、logger 门面、PyO3 模块 |
+| `crates/tracing-logger/src/sink.rs` | 文件落点、轮转、压缩调度、跨进程锁 |
+| `crates/tracing-logger/src/uring.rs` / `iocp.rs` | Linux io_uring / Windows IOCP 写后端 |
+| `crates/tracing-logger/src/py_runtime/` / `py_sink.rs` | Python 绑定和 GIL 边界 |
+| `crates/tracing-logger/tests/` | Rust 集成测试和压测入口 |
 
-热路径和落点由原生扩展实现。原生源码在独立私有仓库维护，不在本 README 展开。
+原生核心就在本仓库的 `crates/tracing-logger`，由 maturin 构建成
+`tracing_logger._core`。`FileSink` 在自定义轮转、ANSI 颜色或原生 sink 不支持的编码下
+会退回纯 Python 实现。
 
 ## 🛠️ 开发
 
+先以可编辑模式构建扩展，再跑 Python 测试：
+
 ```bash
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+python -m pip install maturin pytest zstandard lz4
+maturin develop
 python -m pytest python/tests -q
 ```
 
-公共面是 `python/tracing_logger/`，快速路径回归测试在 `python/tests/`。
+Rust 侧检查：
+
+```bash
+cd crates/tracing-logger
+cargo fmt --check
+cargo clippy --all-targets --features "python,compression,tracing" -- -D warnings
+cargo test --features "python,compression,tracing"
+```
+
+CI 在 Linux 上覆盖 io_uring 与 fork，在 Windows 上覆盖 IOCP。
+`maturin build --release --out dist` 生成 wheel。
 
 ## 🤝 贡献
 
-欢迎提交 Issue 和 PR，较大的改动建议先开 issue 讨论。提交前请确保 Python 行为测试、
-接口兼容性和文档同步。性能改动请附 baseline、测量环境、前后数据和回归结果。
+欢迎提交 Issue 和 PR，较大的改动建议先开 issue 讨论。提交前请跑 Python 测试，以及
+`crates/tracing-logger` 下的 `cargo fmt`、`cargo clippy`、`cargo test`，并确保接口
+兼容性和文档同步。性能改动请附 baseline、测量环境、前后数据和回归结果。
 
 ## 🙏 致谢
 

@@ -1,16 +1,21 @@
 <h1 align="center">tracing-logger</h1>
 
-<p align="center">High-performance Python logging framework · bounded queue · rotation · compression · async · metrics</p>
+<p align="center">High-performance Python logging framework · bounded queue · rotation · compression · async · health metrics</p>
 
 <p align="center">
   <a href="https://www.python.org/">
     <img src="https://img.shields.io/badge/Python-%3E%3D3.12-blue.svg" alt="Python >= 3.12">
   </a>
+  <a href="https://pypi.org/project/tracing-logger/">
+    <img src="https://img.shields.io/pypi/v/tracing-logger.svg" alt="PyPI version">
+  </a>
+  <a href="https://github.com/0xferdv/tracing-logger/actions/workflows/ci.yml">
+    <img src="https://github.com/0xferdv/tracing-logger/actions/workflows/ci.yml/badge.svg" alt="CI">
+  </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT">
   </a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey.svg" alt="Platform">
-  <img src="https://img.shields.io/badge/version-0.1.2-blue.svg" alt="Version 0.1.2">
   <img src="https://img.shields.io/badge/abi3-py312-blue.svg" alt="abi3-py312">
 </p>
 
@@ -20,12 +25,13 @@
 
 Python logging usually formats and writes to handlers on caller threads, so a slow
 handler directly slows every caller. tracing-logger moves records to a bounded queue and
-a dedicated writer; file I/O, rotation, compression, and metrics run in the background.
+a dedicated writer; file I/O, rotation, compression, and health counters run in the
+background.
 
 The hot path is an abi3 native extension with familiar calls: `LoggerConfig`,
-`getLogger`, `info`/`exception`, async `a*`, `catch`/`acatch`, and Prometheus metrics. On
-one thread, direct calls sustain about 1.0–1.2M records/s and internal batching with
-`fmt="%(message)s"` reaches about 2.1–2.3M records/s; caller threads only format and
+`getLogger`, `info`/`exception`, async `a*`, `catch`/`acatch`, and health snapshots. On
+one thread, direct calls sustain about 1M records/s and internal batching with
+`fmt="%(message)s"` reaches about 2.2M records/s; caller threads only format and
 enqueue, without opening files or taking a global lock.
 
 ## ✨ Features
@@ -36,22 +42,23 @@ enqueue, without opening files or taking a global lock.
 - **Producers never touch disk**: `log.info()` filters the level, captures the caller,
   formats `%` arguments, and enqueues. Each logger gets a bounded queue and a writer
   thread by default.
-- **Bounded queues**: `queue_size` limits records, `max_queued_bytes` limits estimated
-  bytes. `overflow="drop"` drops new records and counts them; `overflow="block"` applies
-  backpressure. `rate_limit` caps records per second.
+- **Bounded queues, no silent drops**: `queue_size` limits records and
+  `max_queued_bytes` limits estimated bytes. When a budget is full, producers wait
+  (releasing the GIL) until the writer catches up; `rate_limit` throttles producers the
+  same way. Records are never discarded to make room.
 - **Internal batching**: the public API stays `log.info` / `log.warning` / `log.error`.
   `log_batch=True` is just a keyword argument on `log.info`, off by default. There is no
   separate batch API.
 - **Rotation and compression**: rotate by time (`S/M/H/D/MIDNIGHT/W*`) or size. gzip,
   zstd, and lz4 compress archives on a background thread.
-- **Async**: `ainfo`, `aflush`, `asetup_logging`, and `ashutdown`. With
-  `overflow="block"`, potentially blocking enqueues run in `asyncio.to_thread` and do not
-  stall the event loop.
+- **Async**: `ainfo`, `aflush`, `asetup_logging`, and `ashutdown`. Every async emission
+  is dispatched to a bounded executor, so a full queue backpressures the awaiting task
+  without blocking the event loop or exhausting asyncio's default thread pool.
 - **JSON and tracebacks**: `json=True` emits JSON Lines. `exception()` attaches the
   current traceback, and both console and file output keep physical newlines.
-- **Observability and safety**: `health()`, Prometheus text, JSON snapshots, an
-  instance lock, per-process file isolation, Unix `0600`, and `O_NOFOLLOW` by default.
-  The package has no network client or telemetry.
+- **Observability and safety**: `health()` exposes queue, writer, delivery, and failure
+  counters; plus an instance lock, per-process file isolation, Unix `0600`, and
+  `O_NOFOLLOW` by default. The package has no network client or telemetry.
 
 ## 🚀 Quick Start
 
@@ -59,15 +66,33 @@ enqueue, without opening files or taking a global lock.
 
 - Python 3.12+. Wheels use `abi3-py312`, so one platform wheel covers CPython 3.12,
   3.13, and 3.14.
-- Windows x64, Linux x86_64, and Linux aarch64 (manylinux_2_28).
-- Running a wheel does not require a compiler or extra Python packages. Compression
-  codecs are built into the extension.
-- Only non-UTF-8 encodings or Python fallback sinks with a custom `Rotation` need
-  `zstandard` / `lz4` for compression. gzip is built in.
+- Windows x64 and Linux x86_64 wheels are covered by CI; the Linux aarch64 wheel is
+  cross-built for manylinux_2_28.
+- The native extension needs no compiler or extra Python packages at runtime; gzip,
+  zstd, and lz4 are compiled in, including for Python fallback sinks. `zstandard` and
+  `lz4` are only used by the test suite to decompress archives.
 
 ### Install
 
-Choose the abi3 wheel that matches the platform from
+The package is published on [PyPI](https://pypi.org/project/tracing-logger/):
+
+```bash
+# Latest 0.1.x
+pip install tracing-logger
+
+# Pinned version
+pip install tracing-logger==0.1.2
+```
+
+`pip` selects the wheel for your platform: Windows x64, Linux x86_64, or Linux aarch64
+(glibc >= 2.28). Verify the install:
+
+```python
+import tracing_logger
+print(tracing_logger.__version__)  # 0.1.2
+```
+
+Offline or pinned installs can use the wheels attached to
 [GitHub Releases](https://github.com/0xferdv/tracing-logger/releases/tag/v0.1.2):
 
 ```bash
@@ -85,6 +110,8 @@ pip install tracing_logger-0.1.2-cp312-abi3-manylinux_2_28_aarch64.whl
 
 `basicConfig` and `getLogger` are the primary entry points. `getLogger` is an alias for
 `get_logger`; `basicConfig` and `setup_logging` share the same configuration and registry.
+`basicConfig()` also accepts stdlib-style keywords (`file_name`, `level`, `format`,
+`stream`, `handlers`); `file_mode` must stay `"a"` and `style` must stay `"%"`.
 
 ```python
 from tracing_logger import LoggerConfig, basicConfig, getLogger, flush, shutdown
@@ -121,9 +148,9 @@ logs/billing.log        # < ERROR
 logs/billing_error.log  # >= ERROR
 ```
 
-With the default logger name `runlog`, the error file is `error.log`. Files open lazily:
-creating a config or logger does not touch disk. Directories and files are created on the
-first write.
+With the default logger name `run`, the error file is `error.log`. With
+`console=True`, records are also written to stderr. Files open lazily: creating a config
+or logger does not touch disk. Directories and files are created on the first write.
 
 ### Everyday calls
 
@@ -155,7 +182,7 @@ log.log(30, "warning by number")
 - **Startup warm-up**: call `preload(("api", "worker"))` at startup so the first requests
   do not pay runtime and writer initialization costs.
 - **Audit logs**: use `LoggerConfig.durable(...)`, or enable `sync_on_flush` /
-  `sync_each_batch`, and monitor `health()["drop_reasons"]`.
+  `sync_each_batch`, and monitor `health()["lost"]`, `write_failures`, and `pending`.
 
 ## 📚 Guide
 
@@ -169,13 +196,15 @@ Common fields:
 
 | Field | Default | Purpose |
 |---|---|---|
-| `base_path` / `name` | `"logs"` / `"runlog"` | Log root and logger name |
+| `base_path` / `name` | `"logs"` / `"run"` | Log root and logger name |
 | `name_as_folder` | `False` | Use the logger name as a subdirectory; `for_service()` enables it |
 | `level` | `"INFO"` | Level name or number |
 | `fmt` / `date_fmt` | `DEFAULT_FORMAT` / `"%Y-%m-%d %H:%M:%S"` | Line template and time format |
+| `encoding` / `encoding_errors` | `"utf-8"` / `"backslashreplace"` | Text encoding and error policy |
 | `console` / `files` | `False` / `True` | Write to stderr / create log files |
+| `color` | `None` | ANSI color on console output; files never contain color |
 | `queue_size` / `max_queued_bytes` | `65_536` / `None` | Record and estimated-byte budgets |
-| `overflow` / `rate_limit` | `"drop"` / `None` | Drop or backpressure; per-second limit |
+| `rate_limit` | `None` | Max accepted records per second; backpressure, not drops |
 | `flush_each` / `file_buffer_size` | `True` / `64 KiB` | Flush per batch and file buffer size |
 | `sync_on_flush` / `sync_each_batch` | `False` / `False` | fsync on explicit flush / on every batch |
 | `when` / `interval` / `keep` | `"D"` / `1` / `3` | Time rotation and archive retention |
@@ -217,7 +246,7 @@ production = LoggerConfig.production("api", project_root="/srv/app")
 
 ```python
 from tracing_logger import LoggerConfig, get_logger, get_service_logger
-from tracing_logger import setup_logging, flush, shutdown, dropped
+from tracing_logger import setup_logging, flush, shutdown
 
 setup_logging(LoggerConfig.for_service("api", base_path="/var/log/app"))
 log = get_logger("api")
@@ -229,18 +258,20 @@ ok = shutdown()            # reject new records -> drain -> flush/close -> join 
 ```
 
 - `setup_logging` is idempotent. Use `setup_logging(config, force=True)` to replace the
-  configuration. During a rebuild, `get_logger()` returns a facade that only counts drops.
+  configuration. Concurrent `get_logger()` calls wait for a rebuild to finish and then
+  return a normal logger, not a stderr fallback.
 - `get_logger(name)` returns the same native facade for the same name. Passing a different
   configuration after assembly does not rebuild it.
 - `preload(("api", "worker"))` assembles several loggers at startup in one call.
 - `flush()` is a queue barrier. `shutdown()` is idempotent, and `atexit` calls it
   automatically. Both return `bool`.
-- After `shutdown()`, `get_logger()` returns a dropping facade. Call `setup_logging(...)`
-  explicitly to restore logging.
-- `dropped()` returns the process-wide drop count. `log.dropped` and
-  `health()["dropped"]` use the same counter.
-- After fork, call `setup_logging` in the child. Do not reuse the parent runtime. Windows
-  has no fork.
+- After `shutdown()`, `get_logger()` returns a stderr fallback facade. Call
+  `setup_logging(...)` explicitly to restore logging.
+- `health()["lost"]` is the per-logger loss counter; `accepted`, `delivered`, and
+  `pending` reconcile it. A healthy logger reports `lost == 0`.
+- After fork, atfork hooks discard inherited writer threads; call `get_logger()` again in
+  the child and it rebuilds from the parent configuration. Do not reuse the parent
+  runtime. Windows has no fork.
 
 ### Formatting and tracebacks
 
@@ -259,10 +290,13 @@ if log.isEnabledFor(10):             # check before building expensive messages
   if `args` are present.
 - `args` are formatted at emit time on the caller thread, so strings are not built early.
 - `exc_info` accepts `True`, an exception object, a tuple, `False`, or `None`.
-- `exception()` attaches a traceback by default; `traceback=False` disables it. Auto
-  traceback for `error` / `critical` inside `except` is controlled by `auto_exc_info`.
-- Formatting failures never propagate to application code. They are counted under the
-  `format` drop reason and reported once.
+- `exception()` attaches a traceback by default; pass `exc_info=False` to disable it for
+  one call, or set `LoggerConfig(traceback=False)` for the logger default. Auto traceback
+  for `error` / `critical` inside `except` is controlled by `auto_exc_info`.
+- Rendering failures do not propagate: they increment
+  `health()["format_failures"]`, write one stderr diagnostic per failure, and the record
+  is not delivered. Invalid `extra` keys raise `ValueError` to the caller and also
+  increment `format_failures`.
 
 Default line format:
 
@@ -301,8 +335,9 @@ log.flush()
   lock, and syscall overhead.
 - Enqueue releases the GIL. If a thread mixes direct calls with batching, the buffer is
   drained before the direct call so ordering is preserved.
-- Batching supports `overflow="drop"` only. Direct calls are required for strict
-  backpressure.
+- Batching is lossless: when the queue or byte budget is full, the flushing producer
+  waits (releasing the GIL) for the writer. Use `queue_size` / `max_queued_bytes` to
+  bound memory.
 
 For counting only, use `NullSink`:
 
@@ -339,12 +374,14 @@ async def main():
 asyncio.run(main())
 ```
 
-- Async methods return awaitables. Without `await`, nothing is written and no record is
-  constructed.
+- Async methods return awaitables. Without `await`, no line is written and the pending
+  record is discarded (counted in `health()["async_cancelled"]`).
 - The caller location and `exc_info` are captured at call time; rendering happens at
   await time.
-- With `overflow="drop"`, enqueue is non-blocking. With `overflow="block"`, a full queue
-  moves the enqueue to `asyncio.to_thread`, keeping the event loop responsive.
+- Every async emission is dispatched to a bounded executor, so a full queue
+  backpressures the awaiting task without blocking the event loop or starving
+  `aflush`/`ashutdown`. Global loggers share one process-wide executor; explicit
+  `Runtime` instances use a private bounded executor.
 - FastAPI and aiohttp can call `await log.ainfo(...)` directly; `run_in_executor` is
   unnecessary.
 - Do not call `aflush` / `flush` / `shutdown` inside a custom `Sink`; those control calls
@@ -386,15 +423,16 @@ LoggerConfig(
 LoggerConfig(
     base_path="logs",
     name="api",
-    json=True,   # JSON Lines; fmt is ignored
+    json=True,   # JSON Lines; keep the default fmt
 )
 ```
 
 JSON fields include `schema/time/level/logger/pid/thread/message`, with optional
-`file/line/module_chain/exception`. `json=True` cannot be combined with color options.
-Text templates support `asctime`, `msecs`, `process`, `thread`, `module_chain`, `lineno`,
-`levelname`, `message`, and other fields. Unknown fields or conversions raise `ValueError`
-during assembly.
+`file/line/module_chain/exception`. `json=True` requires the default `fmt` and cannot be
+combined with color options; either raises `ValueError` at construction. Text templates
+support `asctime`, `msecs`, `process`, `thread`, `module_chain`, `lineno`, `levelname`,
+`message`, and other fields. Unknown fields or conversions raise `ValueError` during
+assembly.
 
 A custom sink needs `matches` / `write` / `flush` / `close`. Implementing the optional
 block protocol lets the writer merge records of the same level into one multi-line string:
@@ -473,36 +511,41 @@ Only `Exception` is caught. `default` is the return value when no custom handler
 `reraise=True` logs the exception and re-raises it. A synchronous `catch` handler must not
 return an awaitable; use `acatch` in async code.
 
-### Health and metrics
+### Health and introspection
 
 ```python
 health = log.health()
-print(health["pending"], health["dropped"], health["drop_reasons"])
+print(health["pending"], health["lost"], health["format_failures"])
 
-from tracing_logger import prometheus, snapshot
+from tracing_logger import get_handlers, loggers
 
-text = prometheus()   # Prometheus text, ready for /metrics
-data = snapshot()     # {"dropped_total": int, "loggers": [health, ...]}
+for logger in loggers():          # registry snapshot; does not create loggers
+    stats = logger.health()
+    print(logger.name, stats["accepted"], stats["delivered"], stats["lost"])
+
+handlers = get_handlers("api")    # handler snapshot; does not create the logger
 ```
 
 Common fields:
 
 | Key | Meaning |
 |---|---|
-| `alive` | Whether all writers are alive |
-| `pending` / `buffered` | Records queued / records in producer buffers |
-| `queued_records` / `queued_bytes` | Queue and writer in-flight budget |
-| `dropped` / `drop_reasons` | Total drops / drops by reason |
-| `emitted` / `by_level` | Enqueued records / per-level counts |
+| `alive` / `restarts` | Writers alive / writer restarts after a panic |
+| `pending` / `buffered` | Queued records / records in producer-local batch buffers |
+| `queued_records` / `queued_bytes` | Current queue + in-flight budget; `peak_*` fields track high-water marks |
+| `queue_capacity` / `queue_byte_capacity` | Effective record and byte limits; `max_queued_bytes=None` derives `queue_size × 256` bytes (16 MiB by default) |
+| `accepted` / `delivered` / `filtered` / `lost` | Delivery accounting; `lost` stays `0` for a healthy logger |
+| `emitted` / `by_level` | Enqueued records / counts by level |
 | `write_failures` / `flush_failures` / `close_failures` | Sink failure counts |
-| `restarts` / `rollovers` | Writer restarts / file rotations |
-| `handler_stats` | Per-handler `name/kind/native/writes/errors` |
+| `format_failures` / `async_cancelled` | Rendering/`extra` failures / async records never awaited |
+| `fallback_writes` / `sink_partial_failures` | stderr fallbacks / batches with partial sink failures |
+| `rollovers` | Total rotations across handlers |
+| `handler_stats` | Per handler: `name`, `kind`, `native`, `writes`, `errors`, `flush_errors`, `close_errors`, `io_backend` |
+| `workers` | Per writer: `name`, `active`, `pending`, `buffered`, `alive` |
 
-`drop_reasons` includes `overload`, `write_error`, `shutdown`, `no_handler`, `format`,
-`worker_dead`, `reentrant`, `rate_limited`, and `oversize`. Prometheus metrics include
-`tracing_logger_dropped_total`, `tracing_logger_emitted_total`,
-`tracing_logger_pending`, `tracing_logger_queued_bytes`, and
-`tracing_logger_handler_writes_total`.
+`handler_stats[*].io_backend` is one of `unopened`, `buffered`, `io_uring`, `iocp`,
+`python`, or `null`. Under `isolate_python_sinks`, `accepted` / `delivered` / `lost`
+are counted per writer group, so the same record can appear in both groups.
 
 ### Multiprocess and instance lock
 
@@ -524,7 +567,8 @@ LoggerConfig(
   process its own directory.
 - Two logger names resolving to the same log file are rejected at assembly time, including
   Windows case folding.
-- After fork, call `setup_logging` in the child instead of reusing the parent runtime.
+- After fork, atfork hooks discard inherited writer threads; `get_logger()` in the child
+  rebuilds from the parent configuration. Do not reuse the parent runtime.
 
 ## ⚡ Performance
 
@@ -541,13 +585,14 @@ thread (2026-11-30):
 | `log.info` + `log_batch=True` + `fmt="%(message)s"` | about 2.1–2.3M records/s |
 | `await log.ainfo(...)` + `fmt="%(message)s"` | about 1.0–1.1M records/s |
 
-- **200 MB/s is byte throughput.** The internal batch engine plus `FileSink` already
-  exceeds it; the direct path at about 1.1M records/s × 180 B is about 200 MB/s. Plan
-  durable bandwidth separately based on disk and `sync_on_flush`.
-- **2M records/s is direct-record throughput.** It is reached with `fmt="%(message)s"` and
-  `log_batch=True`.
-- **200M records/s is not realistic for direct Python calls on one machine.** That scale
-  requires block or byte-level batching.
+- Direct calls move roughly 180-byte records at about 1.1M/s, around 200 MB/s; the
+  internal batch engine plus `FileSink` can exceed that byte rate.
+- 2M records/s requires `fmt="%(message)s"` plus `log_batch=True`.
+- 200M records/s is not realistic for per-record Python calls on one machine; that
+  scale needs block or byte-level batching.
+
+Numbers are indicative; CPU model, thermal state, and logger layout can move them by
+roughly ±20%.
 
 Linux builds include the `io-uring` feature by default. File sinks try io_uring when first
 opened; Windows tries Overlapped + IOCP; if the kernel or syscall is unavailable, the sink
@@ -565,27 +610,51 @@ falls back to `BufWriter`. The public configuration does not expose an I/O backe
 | `python/tracing_logger/sink.py` | `FileSink` / `ConsoleSink` |
 | `python/tracing_logger/rotation.py` | Time and size rotation |
 | `python/tracing_logger/catch.py` | `catch` / `acatch` decorators |
-| `python/tracing_logger/metrics.py` | Prometheus text and JSON snapshots |
+| `python/tracing_logger/lock.py` | Instance and cross-process file locks |
+| `python/tracing_logger/runtime.py` | Explicit `Runtime` API |
+| `python/tracing_logger/adapter.py` | `logging.LoggerAdapter`-style adapter |
 | `python/tests/` | Fast-path and regression tests |
+| `crates/tracing-logger/src/lib.rs` | Rust runtime, logger facade, PyO3 module |
+| `crates/tracing-logger/src/sink.rs` | File sinks, rotation, compression scheduling, cross-process locks |
+| `crates/tracing-logger/src/uring.rs` / `iocp.rs` | Linux io_uring and Windows IOCP write backends |
+| `crates/tracing-logger/src/py_runtime/` / `py_sink.rs` | Python bindings and GIL boundaries |
+| `crates/tracing-logger/tests/` | Rust integration tests and stress harness |
 
-The hot path and sinks live in a native extension. Its source is maintained in a separate
-private repository and is not covered here.
+The native core lives in `crates/tracing-logger` in this repository and is built into
+`tracing_logger._core` by maturin. `FileSink` falls back to a pure Python implementation
+for custom rotations, ANSI color, or encodings the native sink does not support.
 
 ## 🛠️ Development
 
+Build the extension in editable mode, then run the Python suite:
+
 ```bash
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+python -m pip install maturin pytest zstandard lz4
+maturin develop
 python -m pytest python/tests -q
 ```
 
-The public surface is `python/tracing_logger/`; fast-path regression tests live in
-`python/tests/`.
+Rust checks:
+
+```bash
+cd crates/tracing-logger
+cargo fmt --check
+cargo clippy --all-targets --features "python,compression,tracing" -- -D warnings
+cargo test --features "python,compression,tracing"
+```
+
+CI runs the Python suite on Linux with io_uring and fork coverage, and on Windows with
+IOCP coverage. `maturin build --release --out dist` produces the wheels.
 
 ## 🤝 Contributing
 
 Issues and pull requests are welcome. For larger changes, open an issue first. Before
-submitting, run the Python tests, check interface compatibility, and update the
-documentation. Performance changes should include a baseline, measurement environment,
-before/after numbers, and regression results.
+submitting, run the Python tests plus `cargo fmt`, `cargo clippy`, and `cargo test` in
+`crates/tracing-logger`, check interface compatibility, and update the documentation.
+Performance changes should include a baseline, measurement environment, before/after
+numbers, and regression results.
 
 ## 🙏 Acknowledgements
 
