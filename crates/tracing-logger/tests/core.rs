@@ -288,6 +288,10 @@ fn sink_rotates_compresses_and_keeps_every_record() {
             compression: Some(Compression::Gzip),
             flush_each: false,
             line_break: Some("\n".to_string()),
+            // 本用例只验证轮转与压缩。并行测试会同时申请 io_uring 固定缓冲，
+            // 8 MiB memlock 的 runner 上可能触发一次环境性回退告警；后端行为
+            // 由 `io_uring_backend_rotates_and_keeps_every_record` 单独覆盖.
+            io_backend: IoBackend::Buffered,
             ..Default::default()
         },
     )
@@ -297,7 +301,8 @@ fn sink_rotates_compresses_and_keeps_every_record() {
             .unwrap();
     }
     sink.flush().unwrap();
-    assert!(sink.take_warnings().is_empty());
+    let warnings = sink.take_warnings();
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
     sink.close();
     assert_eq!(count_records(&dir, "app.log", Compression::Gzip), 2000);
     assert!(dir.join("app.log.1.gz").exists());
