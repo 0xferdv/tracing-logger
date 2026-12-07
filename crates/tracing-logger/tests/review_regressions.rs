@@ -276,6 +276,9 @@ fn flush_after_external_unlink_replays_pending_bytes() {
         FileSinkOptions {
             flush_each: false,
             buffer_size: 1024,
+            // 重放缓冲只保留“尚未交给后端”的字节；io_uring/IOCP 每批都会排空，
+            // 这里固定 buffered 后端才能稳定覆盖 unlink 前的待写数据.
+            io_backend: IoBackend::Buffered,
             line_break: Some("\n".to_string()),
             ..Default::default()
         },
