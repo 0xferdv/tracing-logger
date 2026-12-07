@@ -22,6 +22,7 @@ if str(_PACKAGE_ROOT) not in sys.path:
 import tracing_logger as tl
 from tracing_logger import lock as lock_module
 from tracing_logger import registry as registry_module
+from tracing_logger import sink as sink_module
 from tracing_logger.rotation import SizeRotation, TimeRotation
 
 
@@ -265,7 +266,7 @@ def test_release_all_does_not_invert_lock_order(tmp_path, monkeypatch):
     assert path not in lock_module.held_locks()
 
 
-def test_temp_cleanup_preserves_other_loggers_purge_files(tmp_path):
+def test_temp_cleanup_preserves_other_loggers_purge_files(tmp_path, monkeypatch):
     path = tmp_path / "app.log"
     sink = tl.FileSink(path, color=True)
     own = tmp_path / ".app.log.1.123.0.purging"
@@ -275,8 +276,22 @@ def test_temp_cleanup_preserves_other_loggers_purge_files(tmp_path):
     old = time.time() - 7200
     os.utime(own, (old, old))
     os.utime(other, (old, old))
+
+    class FixedClock:
+        """固定推进后的时钟，避免依赖真实墙钟与机器 uptime."""
+
+        def monotonic(self) -> float:
+            # 远大于 60s 节流窗口，保证本轮一定真正扫描目录.
+            return 1_000.0
+
+        def time(self) -> float:
+            # 截止时间 = 固定时钟 - 1 小时 = old + 3600，两个文件的 mtime 都判为过期.
+            return old + 7200
+
     try:
-        sink._impl._cleanup_temps()
+        with monkeypatch.context() as patch:
+            patch.setattr(sink_module, "time", FixedClock())
+            sink._impl._cleanup_temps()
         assert not own.exists()
         assert other.exists()
     finally:
