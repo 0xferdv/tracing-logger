@@ -275,6 +275,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # semver baseline 取自上一个 release 标签，需要完整标签历史.
+          fetch-depth: 0
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -293,6 +296,16 @@ jobs:
         working-directory: crates/tracing-logger
         run: cargo deny check advisories bans licenses sources
 
+      # `check-release` 默认去 crates.io 找 baseline，但本包从未发布，
+      # 同名（下划线）的 `tracing_logger 0.1.0` 是无关项目。
+      # 改为对比仓库自己的上一个 release 标签；在该标签还没有 Rust crate 时跳过.
       - name: Check semver
         working-directory: crates/tracing-logger
-        run: cargo semver-checks check-release
+        run: |
+          tag=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || echo "")
+          if [ -n "$tag" ] && git cat-file -e "$tag:crates/tracing-logger/Cargo.toml" 2>/dev/null; then
+            cargo semver-checks check-release --baseline-rev "$tag"
+          else
+            echo "no previous release contains crates/tracing-logger; semver gate starts with the next release"
+          fi
+
