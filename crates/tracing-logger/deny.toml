@@ -14,7 +14,7 @@ allow = [
     "Apache-2.0",
 ]
 clarify = [
-    { name = "tracing-logger", version = "0.1.2", expression = "MIT", license-files = [] },
+    { name = "tracing-logger", version = "0.1.3", expression = "MIT", license-files = [] },
 ]
 
 [sources]
