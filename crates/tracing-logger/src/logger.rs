@@ -1674,6 +1674,9 @@ pub(crate) fn render_json(
     writer.push_text(",\"thread\":")?;
     // SAFETY: PyThread_get_thread_ident 只读取当前解释器线程标识，无前置条件.
     let thread = unsafe { pyo3::ffi::PyThread_get_thread_ident() };
+    // `c_ulong` 在 LP64 平台就是 u64、在 Windows 是 u32；转换只在后者非平凡，
+    // 但 clippy 只能按单个 target 判断，统一放行以免 Linux CI 报 useless_conversion.
+    #[allow(clippy::useless_conversion)]
     let thread = u64::from(thread);
     writer.push_text(&thread.to_string())?;
     writer.push_text(",\"message\":")?;
