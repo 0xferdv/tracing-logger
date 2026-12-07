@@ -13,7 +13,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use pyo3::exceptions::PyOSError;
@@ -23,6 +24,9 @@ use pyo3::prelude::*;
 /// 0..4096 保留给 PID 文本.
 #[cfg(windows)]
 const LOCK_OFFSET: u64 = 4096;
+/// 锁文件 PID 文本的最大读取字节数；
+/// 锁文件只需容纳一个十进制 PID，超长内容按损坏处理.
+const OWNER_MAX_BYTES: u64 = 128;
 /// 读取持锁进程 PID 的最大尝试次数；
 /// 对方可能只写了一半.
 const OWNER_READ_ATTEMPTS: usize = 5;
@@ -37,36 +41,89 @@ pyo3::create_exception!(
     "this log file is already in use by another process"
 );
 
-/// 获取 Rust 互斥锁；
-/// 锁中毒时继续使用内部值.
+/// 锁文件句柄与独立关闭状态.
 ///
-/// 原因：锁只保护 `Option<File>`，即使持锁线程 panic，内部值仍是可用的文件句柄；
-/// 让后续调用直接失败反而会把一次 panic 放大成整个进程无法释放锁.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// `ManuallyDrop` 让 atfork 可以在不接触继承 Mutex 的情况下关闭 fd；
+/// 关闭状态保证后续 File 析构不会关闭已被复用的 fd 编号.
+struct LockHandle {
+    file: std::mem::ManuallyDrop<File>,
+    closed: AtomicBool,
+}
+
+impl LockHandle {
+    fn new(file: File) -> Arc<Self> {
+        Arc::new(Self {
+            file: std::mem::ManuallyDrop::new(file),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// 只关闭本进程继承的句柄，不执行 flock/LockFileEx 解锁.
+    fn close_inherited(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY：closed 的 CAS 保证只关闭一次；fd 来自仍存活的 ManuallyDrop<File>.
+            unsafe { libc::close(self.file.as_raw_fd()) };
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            // SAFETY：closed 的 CAS 保证只关闭一次；句柄来自仍存活的 ManuallyDrop<File>.
+            unsafe { CloseHandle(self.file.as_raw_handle() as HANDLE) };
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = &self.file;
+        }
+    }
+}
+
+impl Drop for LockHandle {
+    fn drop(&mut self) {
+        if !self.closed.load(Ordering::Acquire) {
+            // SAFETY：未关闭时才允许 File 正常关闭；ManuallyDrop 只转移这一职责.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.file) };
+        }
+    }
 }
 
 /// 单实例文件锁的原生句柄.
 ///
 /// Python 层负责“同进程可重入”的去重；
-/// 本类型只保证一个 open file description
-/// 上最多有一个进程持有排他锁.
+/// 活动句柄用 AtomicPtr 发布，atfork 不依赖任何继承互斥锁即可关闭它.
 #[pyclass(module = "tracing_logger._core")]
 pub struct RawInstanceLock {
-    /// 锁文件路径；
-    /// 父目录不存在时 `acquire` 会创建.
+    /// 锁文件路径；父目录不存在时 `acquire` 会创建.
     path: PathBuf,
-    /// 持有的锁文件；
-    /// `None` 表示当前进程未持有.
-    file: Mutex<Option<File>>,
+    /// 当前持有的锁句柄；空指针表示未持有.
+    file: AtomicPtr<LockHandle>,
+    /// 可供 `held` 无锁查询的持有状态.
+    held: AtomicBool,
+    /// acquire/release 的状态迁移锁；PID 字让 fork 子进程可回收继承所有权.
+    transition: AtomicU64,
+}
+
+struct InstanceTransitionGuard<'a>(&'a RawInstanceLock);
+
+impl Drop for InstanceTransitionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.transition.store(0, Ordering::Release);
+    }
 }
 
 /// `acquire_without_gil` 的结果：Python 异常在重新拿到 GIL 之后再构造，
 /// 这样磁盘 I/O 全程不占解释器.
 enum AcquireOutcome {
-    Locked(File),
+    Locked(Arc<LockHandle>),
     Busy(String),
     Failed(String),
 }
@@ -85,20 +142,38 @@ impl RawInstanceLock {
                 }
             }
         }
-        let mut file = match OpenOptions::new()
+        let mut options = OpenOptions::new();
+        options
             .read(true)
             .write(true)
             .create(true)
             // 获取锁之前不能 truncate：否则会擦掉当前持锁进程写入的 PID.
-            .truncate(false)
-            .open(&self.path)
+            .truncate(false);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // 打开链接本身而非目标，随后按句柄拒绝 reparse point.
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        let mut file = match options.open(&self.path) {
             Ok(file) => file,
             Err(error) => return AcquireOutcome::Failed(error.to_string()),
         };
+        if let Err(error) = validate_lock_file(&file) {
+            return AcquireOutcome::Failed(error.to_string());
+        }
         match try_lock(&file) {
             Ok(true) => {}
-            Ok(false) => return AcquireOutcome::Busy(self.read_owner()),
+            Ok(false) => return AcquireOutcome::Busy(Self::read_owner(&file)),
             Err(error) => return AcquireOutcome::Failed(error.to_string()),
         }
         // 锁已持有；
@@ -109,7 +184,7 @@ impl RawInstanceLock {
         let _ = file.flush();
         // 立刻让竞争进程看到 PID（等价于 os.fsync）.
         let _ = file.sync_all();
-        AcquireOutcome::Locked(file)
+        AcquireOutcome::Locked(LockHandle::new(file))
     }
 
     fn busy_error(&self, owner: String) -> PyErr {
@@ -135,14 +210,25 @@ impl RawInstanceLock {
     /// 文件暂时为空或读取失败时返回空串.
     /// 原因：持锁方写入 PID 与竞争方读取存在竞态，短暂重试能拿到更有用的报错；
     /// 但重试必须有上限，不能在排障路径上无限等待.
-    fn read_owner(&self) -> String {
+    fn read_owner(file: &File) -> String {
         for attempt in 0..OWNER_READ_ATTEMPTS {
-            if let Ok(mut file) = File::open(&self.path) {
-                let mut text = String::new();
-                if file.read_to_string(&mut text).is_ok() {
-                    let text = text.trim().to_string();
-                    if !text.is_empty() {
-                        return text;
+            // 只从已打开并校验的句柄读取；不能再按路径打开，否则路径被替换后会跟随链接.
+            if let Ok(mut reader) = file.try_clone() {
+                if reader.seek(SeekFrom::Start(0)).is_ok() {
+                    let mut text = String::new();
+                    // 只读固定前缀；恶意大锁文件不能放大排障路径的内存.
+                    if reader
+                        .take(OWNER_MAX_BYTES)
+                        .read_to_string(&mut text)
+                        .is_ok()
+                    {
+                        let text = text.trim().to_string();
+                        if !text.is_empty()
+                            && text.len() <= 32
+                            && text.bytes().all(|byte| byte.is_ascii_digit())
+                        {
+                            return text;
+                        }
                     }
                 }
             }
@@ -151,6 +237,32 @@ impl RawInstanceLock {
             }
         }
         String::new()
+    }
+    /// 序列化 acquire/release 的句柄状态迁移.
+    ///
+    /// 返回：当前线程持有的迁移守卫.
+    /// 原因：普通 Mutex 在 fork 后可能永久锁住；PID 状态字允许子进程回收父进程遗留.
+    fn lock_transition(&self) -> InstanceTransitionGuard<'_> {
+        let pid = u64::from(std::process::id());
+        loop {
+            match self.transition.compare_exchange_weak(
+                0,
+                pid,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return InstanceTransitionGuard(self),
+                Err(owner) if owner != 0 && owner != pid => {
+                    let _ = self.transition.compare_exchange_weak(
+                        owner,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+                Err(_) => std::thread::yield_now(),
+            }
+        }
     }
 }
 
@@ -162,7 +274,9 @@ impl RawInstanceLock {
     fn new(path: String) -> Self {
         Self {
             path: PathBuf::from(path),
-            file: Mutex::new(None),
+            file: AtomicPtr::new(std::ptr::null_mut()),
+            held: AtomicBool::new(false),
+            transition: AtomicU64::new(0),
         }
     }
 
@@ -175,13 +289,12 @@ impl RawInstanceLock {
     /// 当前进程是否持有该锁.
     #[getter]
     fn held(&self) -> bool {
-        // fork 子进程可能继承一把永远锁住的 Mutex；
-        // 健康/查询调用按“已持有”处理，
-        // 不要死锁.
-        match self.file.try_lock() {
-            Ok(slot) => slot.is_some(),
-            Err(_) => true,
-        }
+        self.held.load(Ordering::Acquire)
+    }
+
+    /// 是否已发布句柄；只读取指针值，不解引用，可与释放并发.
+    fn has_handle(&self) -> bool {
+        !self.file.load(Ordering::Acquire).is_null()
     }
 
     /// 获取锁；
@@ -193,11 +306,9 @@ impl RawInstanceLock {
     /// 建目录/开文件失败返回 `OSError`.
     /// 原因：磁盘 I/O 在释放 GIL 的状态下执行，慢盘不会冻住整个解释器.
     fn acquire(&self, py: Python<'_>) -> PyResult<()> {
-        {
-            let slot = lock(&self.file);
-            if slot.is_some() {
-                return Ok(());
-            }
+        let _transition = self.lock_transition();
+        if self.held() || self.has_handle() {
+            return Ok(());
         }
         // 建目录 / 开文件 / 抢锁 / 写 PID / fsync 都是磁盘 I/O，可能慢到秒级
         // （网络盘、杀毒软件）.
@@ -205,22 +316,36 @@ impl RawInstanceLock {
         // 其它服务连 get_logger 都只能排队等解释器.
         let outcome = py.detach(|| self.acquire_without_gil());
         match outcome {
-            AcquireOutcome::Locked(file) => {
-                let mut slot = lock(&self.file);
-                if slot.is_some() {
-                    // 并发的另一次 acquire 已经先放进去了：本次句柄多余，放掉即可.
-                    drop(slot);
-                    unlock(&file);
-                    return Ok(());
+            AcquireOutcome::Locked(handle) => {
+                let pointer = Arc::into_raw(handle).cast_mut();
+                loop {
+                    match self.file.compare_exchange(
+                        std::ptr::null_mut(),
+                        pointer,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            self.held.store(true, Ordering::Release);
+                            return Ok(());
+                        }
+                        Err(current) if current.is_null() => continue,
+                        Err(_) => {
+                            // SAFETY：CAS 失败时 pointer 的所有权未转移，由本分支取回并释放.
+                            let handle = unsafe { Arc::from_raw(pointer) };
+                            if !handle.closed.load(Ordering::Acquire) {
+                                unlock(handle.file());
+                            }
+                            // 已有句柄先于本次释放，本次 acquire 可在该释放前线性化成功.
+                            return Ok(());
+                        }
+                    }
                 }
-                *slot = Some(file);
-                Ok(())
             }
             AcquireOutcome::Busy(owner) => {
-                // 同一进程内两个线程可能同时越过开头的 try-lock：
-                // 先拿到锁的线程已经填入 `self.file`，后到者应幂等成功，
-                // 不能把“自己进程已持有”误报成外部进程占用.
-                if lock(&self.file).is_some() {
+                // 同一进程内两个线程可能同时越过开头检查；
+                // 先拿到锁的线程已经发布句柄，后到者应幂等成功.
+                if self.held() || self.has_handle() {
                     Ok(())
                 } else {
                     Err(self.busy_error(owner))
@@ -237,29 +362,40 @@ impl RawInstanceLock {
     /// 解锁后 drop 句柄再次
     /// 释放内核锁也无害.
     fn release(&self) {
-        let mut slot = lock(&self.file);
-        if let Some(file) = slot.take() {
-            // 解锁前清掉 PID 文本：下一个进程拿到锁到写入自己 PID 之间有极短窗口，
-            // 竞争者在此时探测到 Busy 会读到上一任持有者的过期 PID；
-            // 清空后它只会看到 "owner pid unavailable"，不会误报.
-            let _ = file.set_len(0);
-            unlock(&file);
-            // unlock 后再 drop 句柄是有意的；
-            // 两者都会释放内核锁.
+        let _transition = self.lock_transition();
+        self.held.store(false, Ordering::Release);
+        let pointer = self.file.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if pointer.is_null() {
+            return;
         }
+        // SAFETY：swap 取回发布时的 Arc 所有权，且没有其他线程再持有该指针.
+        let handle = unsafe { Arc::from_raw(pointer) };
+        if handle.closed.load(Ordering::Acquire) {
+            // fork 子进程只关闭继承 fd；不能解锁仍由父进程持有的 open file description.
+            return;
+        }
+        // 解锁前清掉 PID 文本：下一个进程拿到锁到写入自己 PID 之间有极短窗口，
+        // 竞争者在此时探测到 Busy 会读到上一任持有者的过期 PID；
+        // 清空后它只会看到 "owner pid unavailable"，不会误报.
+        let _ = handle.file().set_len(0);
+        unlock(handle.file());
+        // drop 关闭本进程的句柄；unlock 后再 drop 是有意的，两者都会释放内核锁.
     }
 
-    /// fork 子进程：只关闭继承的描述符，不解锁.
+    /// fork 子进程：关闭继承的描述符，不解锁.
     ///
     /// `flock` 绑定在父子进程共享的 open file description 上，子进程解锁会连带释放父进程的锁.
+    /// 关闭不依赖 Mutex；后续 acquire 用 CAS 替换为子进程自己的新句柄.
     fn close_after_fork(&self) {
-        // 用 try_lock：fork 瞬间可能有其他线程持有这把锁；
-        // 子进程不能阻塞在继承锁上.
-        if let Ok(mut slot) = self.file.try_lock() {
-            if let Some(file) = slot.take() {
-                drop(file);
-            }
+        let pointer = self.file.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        self.transition.store(0, Ordering::Release);
+        if pointer.is_null() {
+            return;
         }
+        // SAFETY：swap 取回 Arc 所有权；fork 子进程只有一个线程，不存在并发释放.
+        let handle = unsafe { Arc::from_raw(pointer) };
+        handle.close_inherited();
+        self.held.store(false, Ordering::Release);
     }
 
     /// 调试表示；
@@ -271,6 +407,92 @@ impl RawInstanceLock {
             self.held()
         )
     }
+}
+
+impl Drop for RawInstanceLock {
+    /// 未显式 release 时关闭本进程句柄并解锁；幂等.
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// 校验已打开的锁文件只能是未被重定向的普通单链接文件.
+///
+/// 参数：`file` 是以 no-follow 方式打开的锁文件句柄.
+/// 返回：文件满足锁文件不变量时为 `Ok(())`.
+/// 错误：目录、符号链接、reparse point 或多链接文件均被拒绝.
+/// 原因：检查绑定已打开句柄，避免 open 后的路径替换绕过校验.
+#[cfg(unix)]
+fn validate_lock_file(file: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() || metadata.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "instance lock must be a regular file with exactly one hard link",
+        ));
+    }
+    Ok(())
+}
+
+/// Windows 锁文件校验；语义与 Unix 相同，reparse tag 必须为 0.
+#[cfg(windows)]
+fn validate_lock_file(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{FALSE, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO,
+    };
+    let handle = file.as_raw_handle() as HANDLE;
+    // SAFETY：结构体是 POD，全零是合法初值.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY：句柄来自仍存活的 file，输出结构在调用期间有效.
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || info.nNumberOfLinks != 1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "instance lock must be a regular non-reparse file with exactly one hard link",
+        ));
+    }
+    let mut tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY：句柄有效，tag 在调用期间有效且独占.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileAttributeTagInfo,
+            (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || tag.ReparseTag != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "instance lock must not be a reparse point",
+        ));
+    }
+    Ok(())
+}
+
+/// 其他平台只能验证普通文件属性.
+#[cfg(not(any(unix, windows)))]
+fn validate_lock_file(file: &File) -> io::Result<()> {
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "instance lock must be a regular file",
+        ));
+    }
+    Ok(())
 }
 
 /// 尝试获取 POSIX 排他锁（非阻塞）.

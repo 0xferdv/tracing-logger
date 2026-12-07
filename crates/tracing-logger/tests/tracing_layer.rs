@@ -22,13 +22,16 @@ struct CaptureSink {
 
 impl CaptureSink {
     fn records(&self) -> Vec<Record> {
-        self.records.lock().unwrap().clone()
+        self.records.lock().expect("test operation failed").clone()
     }
 }
 
 impl Sink for CaptureSink {
     fn write(&self, record: &Record) -> Result<(), SinkError> {
-        self.records.lock().unwrap().push(record.clone());
+        self.records
+            .lock()
+            .expect("test operation failed")
+            .push(record.clone());
         Ok(())
     }
 
@@ -153,7 +156,7 @@ trait LockRecords {
 
 impl LockRecords for Arc<CaptureSink> {
     fn lock_records(&self) -> usize {
-        self.records.lock().unwrap().len()
+        self.records.lock().expect("test operation failed").len()
     }
 }
 
@@ -194,13 +197,16 @@ struct RecursiveSink {
 
 impl Sink for RecursiveSink {
     fn write(&self, record: &Record) -> Result<(), SinkError> {
-        let dispatch = self.dispatch.lock().unwrap().clone();
+        let dispatch = self.dispatch.lock().expect("test operation failed").clone();
         if let Some(dispatch) = dispatch {
             tracing::dispatcher::with_default(&dispatch, || {
                 tracing::info!(target: "demo", "nested from sink");
             });
         }
-        self.records.lock().unwrap().push(record.clone());
+        self.records
+            .lock()
+            .expect("test operation failed")
+            .push(record.clone());
         Ok(())
     }
 }
@@ -217,18 +223,18 @@ fn writer_thread_recursion_is_blocked() {
             .queue_size(64)
             .add_sink(SinkConfig::new("recursive", sink.clone()))
             .build()
-            .unwrap(),
+            .expect("test operation failed"),
     );
     let layer = TracingLayer::builder()
         .route("demo", Arc::clone(&logger))
         .build();
     let dispatch = build_dispatch(&layer);
-    *sink.dispatch.lock().unwrap() = Some(dispatch.clone());
+    *sink.dispatch.lock().expect("test operation failed") = Some(dispatch.clone());
     tracing::dispatcher::with_default(&dispatch, || {
         tracing::info!(target: "demo", "outer");
     });
     assert!(logger.flush(Duration::from_secs(5)));
-    assert_eq!(sink.records.lock().unwrap().len(), 1);
+    assert_eq!(sink.records.lock().expect("test operation failed").len(), 1);
     assert!(layer.stats().reentrant >= 1, "{:?}", layer.stats());
     assert!(logger.close(Duration::from_secs(5)));
 }
@@ -253,7 +259,7 @@ fn concurrent_emitters_preserve_all_events() {
         }));
     }
     for handle in handles {
-        handle.join().unwrap();
+        handle.join().expect("test operation failed");
     }
     assert!(layer.flush_all(Duration::from_secs(10)));
     assert_eq!(sink.lock_records(), 2000);
@@ -297,7 +303,7 @@ fn queue_full_backpressures_without_dropping_events() {
             .queue_size(1)
             .add_sink(SinkConfig::new("slow", Arc::new(SlowSink)))
             .build()
-            .unwrap(),
+            .expect("test operation failed"),
     );
     let layer = TracingLayer::builder()
         .route("demo", Arc::clone(&logger))
@@ -331,7 +337,7 @@ fn concurrent_route_updates_do_not_lose_routes() {
         }));
     }
     for handle in handles {
-        handle.join().unwrap();
+        handle.join().expect("test operation failed");
     }
     tracing::dispatcher::with_default(&dispatch, || {
         for index in 0..8 {
@@ -374,6 +380,58 @@ fn runtime_route_updates_are_visible() {
     });
     assert!(logger.flush(Duration::from_secs(5)));
     assert_eq!(sink.lock_records(), 1);
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn target_is_escaped_like_messages_and_fields() {
+    let sink = Arc::new(CaptureSink::default());
+    let logger = logger_with("demo", Level::Info, sink.clone());
+    let layer = TracingLayer::builder()
+        .fallback(Arc::clone(&logger))
+        .build();
+    let dispatch = build_dispatch(&layer);
+    let target = "bad\r\n\x1b[31mtarget\x01";
+    // tracing target 必须是静态字符串；用 Box::leak 仅为构造这条恶意 callsite.
+    let target: &'static str = Box::leak(target.to_string().into_boxed_str());
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::info!(target, "safe");
+    });
+    assert!(logger.flush(Duration::from_secs(5)));
+    let records = sink.records();
+    assert_eq!(records.len(), 1);
+    assert!(!records[0].message.contains(['\r', '\n', '\x1b', '\x01']));
+    assert!(
+        records[0]
+            .message
+            .contains("bad\\r\\n\\x1b[31mtarget\\u{1}"),
+        "{:?}",
+        records[0].message
+    );
+    assert!(!records[0]
+        .metadata
+        .target
+        .contains(['\r', '\n', '\x1b', '\x01']));
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn filtered_counter_excludes_spans() {
+    let sink = Arc::new(CaptureSink::default());
+    let logger = logger_with("demo", Level::Info, sink.clone());
+    let layer = TracingLayer::builder()
+        .route("demo", Arc::clone(&logger))
+        .max_level(tracing::Level::WARN)
+        .build();
+    let dispatch = build_dispatch(&layer);
+    tracing::dispatcher::with_default(&dispatch, || {
+        let _span = tracing::info_span!("not-an-event").entered();
+        tracing::info!(target: "demo", "filtered");
+        tracing::warn!(target: "demo", "kept");
+    });
+    assert!(logger.flush(Duration::from_secs(5)));
+    assert_eq!(layer.stats().filtered, 1);
+    assert_eq!(layer.stats().seen, 1);
     assert!(logger.close(Duration::from_secs(5)));
 }
 

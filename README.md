@@ -29,10 +29,8 @@ a dedicated writer; file I/O, rotation, compression, and health counters run in 
 background.
 
 The hot path is an abi3 native extension with familiar calls: `LoggerConfig`,
-`getLogger`, `info`/`exception`, async `a*`, `catch`/`acatch`, and health snapshots. On
-one thread, direct calls sustain about 1M records/s and internal batching with
-`fmt="%(message)s"` reaches about 2.2M records/s; caller threads only format and
-enqueue, without opening files or taking a global lock.
+`getLogger`, `info`/`exception`, async `a*`, `catch`/`acatch`, and health snapshots.
+Caller threads format and enqueue without opening files or taking a global lock.
 
 ## ✨ Features
 
@@ -67,7 +65,7 @@ enqueue, without opening files or taking a global lock.
 - Python 3.12+. Wheels use `abi3-py312`, so one platform wheel covers CPython 3.12,
   3.13, and 3.14.
 - Windows x64 and Linux x86_64 wheels are covered by CI; the Linux aarch64 wheel is
-  cross-built for manylinux_2_28.
+  cross-built for manylinux_2_17 and smoke-tested during release preparation.
 - The native extension needs no compiler or extra Python packages at runtime; gzip,
   zstd, and lz4 are compiled in, including for Python fallback sinks. `zstandard` and
   `lz4` are only used by the test suite to decompress archives.
@@ -85,7 +83,7 @@ pip install tracing-logger==0.1.2
 ```
 
 `pip` selects the wheel for your platform: Windows x64, Linux x86_64, or Linux aarch64
-(glibc >= 2.28). Verify the install:
+(glibc >= 2.17). Verify the install:
 
 ```python
 import tracing_logger
@@ -100,10 +98,10 @@ Offline or pinned installs can use the wheels attached to
 pip install tracing_logger-0.1.2-cp312-abi3-win_amd64.whl
 
 # Linux x86_64
-pip install tracing_logger-0.1.2-cp312-abi3-manylinux_2_28_x86_64.whl
+pip install tracing_logger-0.1.2-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
 
 # Linux aarch64
-pip install tracing_logger-0.1.2-cp312-abi3-manylinux_2_28_aarch64.whl
+pip install tracing_logger-0.1.2-cp312-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl
 ```
 
 ### Minimal example
@@ -149,8 +147,10 @@ logs/billing_error.log  # >= ERROR
 ```
 
 With the default logger name `run`, the error file is `error.log`. With
-`console=True`, records are also written to stderr. Files open lazily: creating a config
-or logger does not touch disk. Directories and files are created on the first write.
+`console=True`, records are also written to stderr. Log files open lazily: creating a config
+or logger does not open a log file, and directories and files are created on the first
+write. `instance_lock=True` is the exception: acquiring the cross-process lock creates
+`<log file>.lock` (and its parent directory if needed) during logger assembly.
 
 ### Everyday calls
 
@@ -169,6 +169,30 @@ except PaymentError:
 log.log("INFO", "custom level")     # level name or number
 log.log(30, "warning by number")
 ```
+
+### Standard library `logging` bridge
+
+Existing `logging.getLogger(...)` call sites can keep their hierarchy, filters, formatters,
+and `propagate` behavior while using the tracing-logger writer pipeline:
+
+```python
+import logging
+from tracing_logger import LoggerConfig, TracingHandler
+
+handler = TracingHandler(LoggerConfig.for_service("app"))
+handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+logging.basicConfig(handlers=[handler], level=logging.INFO)
+
+logging.getLogger("app.worker").info("order %s created", order_id)
+```
+
+`TracingHandler` calls the standard library formatter once and enqueues the resulting text
+without applying the core `fmt` again. It works with `logging.config.dictConfig`,
+`logging.config.fileConfig`, `LoggerAdapter`, `exc_info`, and `stack_info`. Set
+`structured=True` to forward dynamic `LogRecord` attributes as JSON extra fields.
+
+For an explicit root-logger installation that can be undone, use
+`install_stdlib_bridge(...)` and `uninstall_stdlib_bridge()`.
 
 ### Recommended setups
 
@@ -295,8 +319,9 @@ if log.isEnabledFor(10):             # check before building expensive messages
   for `error` / `critical` inside `except` is controlled by `auto_exc_info`.
 - Rendering failures do not propagate: they increment
   `health()["format_failures"]`, write one stderr diagnostic per failure, and the record
-  is not delivered. Invalid `extra` keys raise `ValueError` to the caller and also
-  increment `format_failures`.
+  is not delivered. Invalid `extra` keys raise to the caller and also increment
+  `format_failures`: reserved keys raise `KeyError`, and non-string keys raise
+  `TypeError`.
 
 Default line format:
 
@@ -378,10 +403,11 @@ asyncio.run(main())
   record is discarded (counted in `health()["async_cancelled"]`).
 - The caller location and `exc_info` are captured at call time; rendering happens at
   await time.
-- Every async emission is dispatched to a bounded executor, so a full queue
-  backpressures the awaiting task without blocking the event loop or starving
-  `aflush`/`ashutdown`. Global loggers share one process-wide executor; explicit
-  `Runtime` instances use a private bounded executor.
+- Async emissions and control methods (`aflush`, `ashutdown`, `asetup_logging`,
+  `aget_logger`, `aget_service_logger`, `aadd_handler`, `aremove_handler`, `aadd_sink`,
+  and `aremove_sink`) use the same bounded executors. A saturated asyncio default
+  executor therefore cannot starve flush or shutdown. Global loggers share one
+  process-wide executor; explicit `Runtime` instances use a private bounded executor.
 - FastAPI and aiohttp can call `await log.ainfo(...)` directly; `run_in_executor` is
   unnecessary.
 - Do not call `aflush` / `flush` / `shutdown` inside a custom `Sink`; those control calls
@@ -456,7 +482,7 @@ class MemorySink:
         self.lines.extend(texts)
 
     def write_block(self, level_no, block):
-        self.lines.extend(block.splitlines())
+        self.lines.extend(block.split("\n"))
 
     def flush(self):
         pass
@@ -481,7 +507,7 @@ get_logger("memory").info("hello")
 
 - `write_many` is optional. Without it, records are written one by one.
 - `write_block` is optional. When implemented, each batch costs one Python call instead of
-  one per record.
+  one per record. Split on `"\n"` rather than `splitlines()` so empty records are preserved.
 - `matches_all_levels = True` suits sinks that accept every level. Do not set it when the
   sink filters records.
 - `write` / `flush` / `close` run only on the writer thread; the sink does not need its own
@@ -570,29 +596,24 @@ LoggerConfig(
 - After fork, atfork hooks discard inherited writer threads; `get_logger()` in the child
   rebuilds from the parent configuration. Do not reuse the parent runtime.
 
-## ⚡ Performance
+## Performance
 
-Numbers below are from Windows 10, 8 logical cores, release wheel, `NullSink`, single
-thread (2026-11-30):
+The repository currently provides a reproducible **Rust producer** benchmark, not an
+end-to-end Python throughput benchmark. Earlier Python records/s figures were removed
+because no checked-in harness, raw samples, or baseline reproduced them. Do not quote
+Python throughput until a versioned benchmark records the Python version, wheel,
+platform, CPU, logger configuration, sink, sample count, and raw results.
 
-| Path | Throughput |
-|---|---:|
-| `log.info` / `log.warning` / `log.warn` (default template) | about 1.0–1.2M records/s |
-| `log.error` (`auto_exc_info=True`) | about 1.1–1.2M records/s |
-| `log("INFO", ...)` | about 0.8–0.9M records/s |
-| `log(20, ...)` | about 1.1–1.2M records/s |
-| `log.info` + `fmt="%(message)s"` | about 1.6–1.7M records/s |
-| `log.info` + `log_batch=True` + `fmt="%(message)s"` | about 2.1–2.3M records/s |
-| `await log.ainfo(...)` + `fmt="%(message)s"` | about 1.0–1.1M records/s |
+Run the supported Rust benchmark from the repository root:
 
-- Direct calls move roughly 180-byte records at about 1.1M/s, around 200 MB/s; the
-  internal batch engine plus `FileSink` can exceed that byte rate.
-- 2M records/s requires `fmt="%(message)s"` plus `log_batch=True`.
-- 200M records/s is not realistic for per-record Python calls on one machine; that
-  scale needs block or byte-level batching.
+```bash
+cd crates/tracing-logger
+cargo bench --bench emit
+```
 
-Numbers are indicative; CPU model, thermal state, and logger layout can move them by
-roughly ±20%.
+See [Benchmarks](docs/benchmarks.md) for coverage and baseline commands. Its results
+exclude Python argument parsing and sink callbacks, so they must not be presented as
+Python facade throughput.
 
 Linux builds include the `io-uring` feature by default. File sinks try io_uring when first
 opened; Windows tries Overlapped + IOCP; if the kernel or syscall is unavailable, the sink
@@ -622,7 +643,8 @@ falls back to `BufWriter`. The public configuration does not expose an I/O backe
 
 The native core lives in `crates/tracing-logger` in this repository and is built into
 `tracing_logger._core` by maturin. `FileSink` falls back to a pure Python implementation
-for custom rotations, ANSI color, or encodings the native sink does not support.
+for custom rotations, ANSI color, encodings the native sink does not support, or encoding
+error handlers that can produce non-UTF-8 bytes (for example `surrogateescape`).
 
 ## 🛠️ Development
 
@@ -646,7 +668,9 @@ cargo test --features "python,compression,tracing"
 ```
 
 CI runs the Python suite on Linux with io_uring and fork coverage, and on Windows with
-IOCP coverage. `maturin build --release --out dist` produces the wheels.
+IOCP coverage. Python 3.13/3.14 compatibility, MSRV 1.85, Miri pure-logic tests,
+dependency policy, and semver checks have separate jobs. `maturin build --release --out dist`
+produces the wheels.
 
 ## 🤝 Contributing
 

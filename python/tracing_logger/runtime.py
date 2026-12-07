@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import functools
+import gc
 import itertools
 import os
 import threading
@@ -39,11 +40,14 @@ from typing import Any
 from tracing_logger import _core
 from tracing_logger import registry as _registry
 from tracing_logger.config import LoggerConfig
-from tracing_logger.lock import release_instance_lock
+from tracing_logger.lock import InstanceLock, release_instance_lock
 
 # 活跃实例的弱集合：atexit 与 fork 钩子只处理仍被用户引用的 Runtime；
 # 被丢弃的实例由 `_core.RuntimeHandle::drop` 异步停止写线程（排空后退出）.
 _RUNTIMES: weakref.WeakSet[Runtime] = weakref.WeakSet()
+# WeakSet 的 add 与快照迭代必须串行；WeakSet 自身的迭代保护只处理弱引用回收,
+# 不能阻止另一个线程在迭代期间显式 add.
+_RUNTIMES_LOCK = threading.RLock()
 _HOOKS_LOCK = threading.Lock()
 _HOOKS_REGISTERED = False
 # fork 钩子重入保护：主动调用全局注册表的重置时，它也会回调本模块.
@@ -62,6 +66,42 @@ _LOGGER_OWNERS: dict[int, weakref.ref[Runtime] | None] = {}
 _DEAD_LOGGER_NAMES: dict[int, str] = {}
 
 
+def _mark_logger_owner_dead(logger: Any) -> None:
+    """给仍被外部持有的 logger 留墓碑，防止其 getChild 回退全局域."""
+    logger_id = id(logger)
+    _LOGGER_OWNERS[logger_id] = None
+    _DEAD_LOGGER_NAMES[logger_id] = logger.name
+
+
+_OWNER_MAP_SOFT_LIMIT = 64
+
+
+def _prune_logger_owner_map() -> None:
+    """GC 后清除已不存在 Logger 的 owner/墓碑映射.
+
+    原生 `Logger` 不支持弱引用，因此在映射超过软上限时扫描一次 GC 对象表；
+    正常小规模 Runtime 不付扫描成本，动态租户场景则不会按历史峰值无限增长.
+    """
+    if len(_LOGGER_OWNERS) <= _OWNER_MAP_SOFT_LIMIT:
+        return
+    live = {id(obj) for obj in gc.get_objects() if isinstance(obj, _core.Logger)}
+    for logger_id in list(_LOGGER_OWNERS):
+        if logger_id not in live:
+            _LOGGER_OWNERS.pop(logger_id, None)
+            _DEAD_LOGGER_NAMES.pop(logger_id, None)
+
+
+def _logger_gc_callback(_phase: str, _info: dict[str, Any]) -> None:
+    """GC 回调；解释器收尾或扫描失败时不能向用户抛异常."""
+    try:
+        _prune_logger_owner_map()
+    except BaseException:
+        return
+
+
+gc.callbacks.append(_logger_gc_callback)
+
+
 class _ReclaimState:
     """GC 兜底回收所需的独立状态.
 
@@ -75,7 +115,7 @@ class _ReclaimState:
 
     def __init__(self, prefix: str) -> None:
         self.prefix = prefix
-        self.locks: list[Path] = []
+        self.locks: list[InstanceLock] = []
         self.loggers: list[Any] = []
         self.reservations: list[tuple[str, LoggerConfig]] = []
         self.runtimes: list[_core.Runtime] = []
@@ -98,8 +138,7 @@ def _release_reclaim_state(state: _ReclaimState) -> None:
     for logger in loggers:
         # 不能直接删除映射：仍被调用方持有的 logger 再调 getChild 会悄悄落到
         # 全局注册表；留下墓碑让分派入口显式报错.
-        _LOGGER_OWNERS[id(logger)] = None
-        _DEAD_LOGGER_NAMES[id(logger)] = logger.name
+        _mark_logger_owner_dead(logger)
     reservations, state.reservations = state.reservations, []
     for name, config in reservations:
         try:
@@ -110,9 +149,9 @@ def _release_reclaim_state(state: _ReclaimState) -> None:
         except Exception:
             continue
     locks, state.locks = state.locks, []
-    for path in locks:
+    for lease in locks:
         try:
-            release_instance_lock(path)
+            release_instance_lock(lease)
         except Exception:
             continue
 
@@ -129,9 +168,15 @@ def _ensure_hooks() -> None:
         os.register_at_fork(after_in_child=_discard_all_after_fork)
 
 
+def _runtime_snapshot() -> tuple[Runtime, ...]:
+    """返回活跃 Runtime 的稳定快照；与注册/摘除共享同一把锁."""
+    with _RUNTIMES_LOCK:
+        return tuple(_RUNTIMES)
+
+
 def _shutdown_all() -> None:
     """进程退出时关停所有仍存活的 Runtime；单个失败不阻止其余关停."""
-    for runtime in list(_RUNTIMES):
+    for runtime in _runtime_snapshot():
         try:
             runtime.shutdown()
         except Exception:
@@ -147,17 +192,19 @@ def _discard_all_after_fork() -> None:
     全局注册表从未启用时（只有显式 Runtime），这里主动执行它的 fork 重置，
     以免继承的锁 FD 与注册表状态无人清理；该重置会回调本函数，用重入标志防环.
     """
-    global _DISCARDING
+    global _DISCARDING, _RUNTIMES_LOCK
     if _DISCARDING:
         return
     _DISCARDING = True
+    # 父进程 fork 时可能正持有快照锁；子进程只有当前线程，必须换新对象.
+    _RUNTIMES_LOCK = threading.RLock()
     try:
         if not _registry._HOOKS_REGISTERED:
             try:
                 _registry._reset_after_fork()
             except Exception:
                 pass
-        for runtime in list(_RUNTIMES):
+        for runtime in _runtime_snapshot():
             try:
                 runtime._discard_after_fork()
             except Exception:
@@ -177,7 +224,7 @@ def _discard_all_after_fork() -> None:
 
 async def _offload_runtime_async(
     runtime_ref: weakref.ref[Runtime], pending: Any
-) -> None:
+) -> Any:
     """弱引用版异步入口：核心运行时不能持有 Runtime 的强引用.
 
     参数：`runtime_ref` 是所属实例的弱引用；`pending` 是待执行的写入 callable.
@@ -188,9 +235,14 @@ async def _offload_runtime_async(
     """
     owner = runtime_ref()
     if owner is None or owner._state != "open":
-        pending()
-        return
-    await owner._offload_async_log(pending)
+        return pending()
+    # PendingRecord 是异步日志；Logger 的 aflush/aadd_* 等控制入口复用同一个
+    # async_runner，但必须分流到独立控制 executor，不能排在日志槽位后面.
+    if not isinstance(pending, _core.PendingRecord):
+        return await _registry._offload_async_control(
+            pending, timeout=_registry._control_timeout(pending)
+        )
+    return await owner._offload_async_log(pending)
 
 
 class Runtime:
@@ -217,6 +269,8 @@ class Runtime:
         "_reclaim",
         "_self_ref",
         "_shutdown_event",
+        "_shutdown_entries",
+        "_shutdown_retry_lock",
         "_shutdown_ok",
         "_state",
         "__weakref__",
@@ -258,6 +312,8 @@ class Runtime:
         self._self_ref = weakref.ref(self)
         # 并发的 shutdown 用事件协调：先到的负责真正关停，后到的等它完成.
         self._shutdown_event = threading.Event()
+        self._shutdown_entries: list[_registry._Entry] = []
+        self._shutdown_retry_lock = threading.Lock()
         self._shutdown_ok = False
         # "open" -> "closed" -> （fork 后）"discarded".
         self._state = "open"
@@ -267,10 +323,12 @@ class Runtime:
         self._finalizer = weakref.finalize(
             self, _release_reclaim_state, self._reclaim
         )
+        _prune_logger_owner_map()
         # 异步日志执行器按实例隔离：一个 Runtime 的慢异步 sink 不会占满
         # 另一个 Runtime 的槽位. 首次 await 时才创建线程.
         self._async_executor: _registry._BoundedExecutor | None = None
-        _RUNTIMES.add(self)
+        with _RUNTIMES_LOCK:
+            _RUNTIMES.add(self)
         _ensure_hooks()
 
     @property
@@ -342,31 +400,34 @@ class Runtime:
                     f"refusing to create {resolved!r}. Reuse logger names or "
                     "raise Runtime(max_loggers=...)"
                 )
-            entry, locked = self._build_and_publish(resolved, chosen)
-            self._entries[resolved] = entry
+            entry, locked, lock_leases = self._build_and_publish(resolved, chosen)
+            entry = entry._replace(lock_paths=locked, lock_leases=lock_leases)
+            # owner 映射必须先于条目发布，避免另一线程走快路径时 getChild 掉进全局域.
             _LOGGER_OWNERS[id(entry.logger)] = self._self_ref
             _DEAD_LOGGER_NAMES.pop(id(entry.logger), None)
+            self._entries[resolved] = entry
             # 登记给 GC 兜底：finalize 时先停写线程，再按这些信息释放占用.
             self._reclaim.loggers.append(entry.logger)
             self._reclaim.reservations.append((resolved, chosen))
             self._reclaim.runtimes.append(entry.runtime)
-            self._reclaim.locks.extend(locked)
+            self._reclaim.locks.extend(lock_leases)
         return entry.logger
 
     def _build_and_publish(
         self, name: str, config: LoggerConfig
-    ) -> tuple[_registry._Entry, tuple[Path, ...]]:
+    ) -> tuple[_registry._Entry, tuple[Path, ...], tuple[InstanceLock, ...]]:
         """初始化运行时并占用路径/单实例锁（调用方持有 `self._lock`）.
 
         顺序：先做路径占用，再创建运行时. 冲突或上限拒绝的调用不应启动写线程；
         构建失败时回滚占位与锁，不留下任何副作用.
         """
         _registry._check_unique_file_paths(name, config)
-        locked = (
+        lock_leases = (
             _registry._acquire_config_locks(name, config)
             if config.instance_lock
             else ()
         )
+        locked = tuple(lease.path for lease in lock_leases)
         owner = f"{self._owner_prefix}:{name}"
         reserved = False
         try:
@@ -384,12 +445,12 @@ class Runtime:
             if reserved:
                 with _registry._LOCK:
                     _registry._release_paths_locked(name, config, owner=owner)
-            for path in locked:
-                release_instance_lock(path)
+            for lease in lock_leases:
+                release_instance_lock(lease)
             raise
-        return entry, locked
+        return entry, locked, lock_leases
 
-    async def _offload_async_log(self, pending: Any) -> None:
+    async def _offload_async_log(self, pending: Any) -> Any:
         """把本 Runtime 的异步记录提交到实例私有 executor.
 
         参数：`pending` 是待执行的渲染/入队 callable.
@@ -398,19 +459,24 @@ class Runtime:
         不再排空的队列.
         """
         if _core.is_writer_thread():
-            pending()
-            return
+            return pending()
         if self._state != "open":
-            pending()
-            return
+            return pending()
         executor = self._async_executor
         if executor is None:
             with self._lock:
-                if self._async_executor is None:
-                    self._async_executor = _registry._BoundedExecutor(
-                        2, _registry._ASYNC_EXECUTOR_LIMIT
-                    )
-                executor = self._async_executor
+                # shutdown 可能在第一次状态检查之后、这里拿锁之前完成；
+                # 锁内必须重新检查，否则会在关停后重新创建线程池并泄漏.
+                if self._state != "open":
+                    executor = None
+                else:
+                    if self._async_executor is None:
+                        self._async_executor = _registry._BoundedExecutor(
+                            2, _registry._ASYNC_EXECUTOR_LIMIT
+                        )
+                    executor = self._async_executor
+        if executor is None:
+            return pending()
         await executor.gate.acquire()
         try:
             future = executor.submit(pending)
@@ -420,12 +486,11 @@ class Runtime:
                 raise
             # executor 正在关闭：退回默认线程池；它也拒绝时直接同步执行.
             try:
-                await asyncio.to_thread(pending)
+                return await asyncio.to_thread(pending)
             except RuntimeError:
-                pending()
-            return
+                return pending()
         future.add_done_callback(lambda _future: executor.gate.release())
-        await asyncio.wrap_future(future)
+        return await asyncio.wrap_future(future)
 
     def _raise_not_open(self) -> None:
         """状态不允许创建 logger 时抛出对应错误."""
@@ -496,47 +561,73 @@ class Runtime:
                 self._state = "closed"
                 entries = list(self._entries.values())
                 self._entries.clear()
+                self._shutdown_entries = entries
+                for entry in entries:
+                    _mark_logger_owner_dead(entry.logger)
                 owner = True
             else:
-                entries = []
                 owner = False
         if not owner:
-            # 等待正在进行的那次关停完成；`stop()` 自带超时，不会永久挂住.
+            # 等待正在进行的那次关停告一段落；若它被 BaseException 打断，
+            # 后续调用必须能重试 stop/清理，而不是直接返回失败的旧结果.
             self._shutdown_event.wait()
-            return self._shutdown_ok
+            with self._shutdown_retry_lock:
+                if not self._shutdown_entries:
+                    return self._shutdown_ok
+                return self._shutdown_remaining(timeout)
+        return self._shutdown_remaining(timeout)
+
+    def _shutdown_remaining(self, timeout: float | None) -> bool:
+        """停止并清理 `_shutdown_entries`；清理中断时保留未完成条目供重试."""
+        entries = list(self._shutdown_entries)
+        failed: list[_core.Runtime] = []
+        clean = False
+        completed = False
         try:
             failed, clean = _registry._stop_runtimes(
                 [entry.runtime for entry in entries], timeout
             )
-            if not failed:
-                for entry in entries:
+            failed_ids = {id(runtime) for runtime in failed}
+            remaining: list[_registry._Entry] = []
+            for index, entry in enumerate(entries):
+                # 仍存活的写线程可能继续排空并写同一路径；在它退出前释放占用，
+                # 会让同名/同路径的新 logger 与旧 writer 双写.
+                if id(entry.runtime) in failed_ids:
+                    remaining.append(entry)
+                    continue
+                try:
                     if entry.config.instance_lock:
-                        for path in _registry._config_lock_paths(
-                            entry.logger.name, entry.config
-                        ):
-                            release_instance_lock(path)
-            for entry in entries:
-                with _registry._LOCK:
-                    _registry._release_paths_locked(
-                        entry.logger.name,
-                        entry.config,
-                        owner=f"{self._owner_prefix}:{entry.logger.name}",
-                    )
-            self._shutdown_ok = not failed and clean
+                        for lease in entry.lock_leases:
+                            release_instance_lock(lease)
+                    with _registry._LOCK:
+                        _registry._release_paths_locked(
+                            entry.logger.name,
+                            entry.config,
+                            owner=f"{self._owner_prefix}:{entry.logger.name}",
+                        )
+                except BaseException:
+                    # 当前条目可能只释放了部分资源；幂等重试必须保留它和后续条目.
+                    remaining.append(entry)
+                    remaining.extend(entries[index + 1 :])
+                    self._shutdown_entries = remaining
+                    raise
+            self._shutdown_entries = remaining
+            self._shutdown_ok = not remaining and clean
+            completed = not remaining
             return self._shutdown_ok
         finally:
-            # 显式关停已经释放过占用；阻止 GC 兜底再次执行导致锁引用计数多减.
-            self._finalizer.detach()
-            self._reclaim.locks.clear()
-            self._reclaim.loggers.clear()
-            self._reclaim.reservations.clear()
-            self._reclaim.runtimes.clear()
+            # 只有完整走完关停与资源释放才撤销 GC 兜底.
+            if completed:
+                self._finalizer.detach()
+                self._reclaim.locks.clear()
+                self._reclaim.loggers.clear()
+                self._reclaim.reservations.clear()
+                self._reclaim.runtimes.clear()
             executor = self._async_executor
             self._async_executor = None
             if executor is not None:
-                # wait=False：已提交任务继续执行完，队列不会卡住；
-                # 之后的新异步调用走“实例已关停”分支直接兜底.
                 executor.shutdown(wait=False)
+            # 即使关停被 BaseException 打断，也不能让并发 shutdown 等待者永久挂起.
             self._shutdown_event.set()
 
     def _discard_after_fork(self) -> None:
@@ -551,9 +642,18 @@ class Runtime:
             else:
                 # 父进程可能恰好在关停中途 fork：状态已 closed，但关停事件
                 # 不会在子进程里被置位. 子进程统一收敛为 discarded，不能等
-                # 父进程的写线程.
-                entries = []
+                # 父进程的写线程. 已超时/中断的条目仍在 reclaim 账本中，
+                # 必须从账本恢复并 discard，否则继承句柄会失去管理.
+                entries = [
+                    _registry._Entry(logger, runtime, config)
+                    for logger, runtime, (_name, config) in zip(
+                        self._reclaim.loggers,
+                        self._reclaim.runtimes,
+                        self._reclaim.reservations,
+                    )
+                ]
             self._state = "discarded"
+            self._shutdown_entries = []
         for entry in entries:
             try:
                 entry.runtime.discard_after_fork()
@@ -627,7 +727,7 @@ def _all_loggers() -> tuple[_core.Logger, ...]:
     调用方可以显式把显式 Runtime 也聚合进来，而不会误停它们.
     """
     found: list[_core.Logger] = []
-    for runtime in list(_RUNTIMES):
+    for runtime in _runtime_snapshot():
         try:
             found.extend(runtime.loggers())
         except Exception:
@@ -662,13 +762,13 @@ def _child_for(logger: _core.Logger, suffix: str) -> _core.Logger | None:
             return None
         raise RuntimeError(
             f"logger {logger.name!r} belongs to a Runtime that has been "
-            "destroyed; create the child logger in a new Runtime instead"
+            "shut down or destroyed; create the child logger in a new Runtime instead"
         )
     owner = owner_ref()
     if owner is None:
         raise RuntimeError(
             f"logger {logger.name!r} belongs to a Runtime that has been "
-            "destroyed; create the child logger in a new Runtime instead"
+            "shut down or destroyed; create the child logger in a new Runtime instead"
         )
     return owner._child_logger(logger, suffix)
 

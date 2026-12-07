@@ -54,6 +54,12 @@ jobs:
         working-directory: crates/tracing-logger
         run: cargo test --features "python,compression,tracing"
 
+      - name: Loom model tests
+        working-directory: crates/tracing-logger
+        env:
+          RUSTFLAGS: --cfg loom
+        run: cargo test --release --test loom_gate
+
       # 基准只做“可编译 + 可运行”门禁（--test 每项跑一次）；共享 runner 的
       # 绝对数字受噪声影响，不能当硬阈值. 回归门禁在专用 runner 上用
       # criterion 的 save-baseline/compare 执行.
@@ -72,8 +78,9 @@ jobs:
           python3 -m venv .venv
           . .venv/bin/activate
           python -m pip install --upgrade pip
-          python -m pip install maturin "pytest>=8" zstandard lz4
+          python -m pip install maturin "pytest>=8" zstandard lz4 structlog mypy
           maturin develop
+          python -m mypy --follow-imports=silent python/tracing_logger/_core.pyi
           pytest -q python/tests
 
       - name: Verify the io_uring write backend on Linux
@@ -161,6 +168,131 @@ jobs:
           python -m venv .venv
           . .venv/Scripts/activate
           python -m pip install --upgrade pip
-          python -m pip install maturin "pytest>=8" zstandard lz4
+          python -m pip install maturin "pytest>=8" zstandard lz4 structlog mypy
           maturin develop
+          python -m mypy --follow-imports=silent python/tracing_logger/_core.pyi
           pytest -q python/tests
+
+  python-compat:
+    name: Python ${{ matrix.python-version }} compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.13", "3.14"]
+    env:
+      CARGO_TERM_COLOR: always
+      PYO3_PYTHON: python3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/tracing-logger
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build extension and run compatibility tests
+        run: |
+          python3 -m venv .venv
+          . .venv/bin/activate
+          python -m pip install --upgrade pip
+          python -m pip install maturin "pytest>=8" zstandard lz4 structlog mypy
+          maturin develop
+          python -m mypy --follow-imports=silent python/tracing_logger/_core.pyi
+          pytest -q python/tests
+
+  msrv:
+    name: MSRV 1.85
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.85
+        uses: dtolnay/rust-toolchain@1.85.0
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/tracing-logger
+
+      - name: Check MSRV
+        working-directory: crates/tracing-logger
+        run: cargo check --all-features
+
+  miri:
+    name: Miri pure-logic tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install nightly with Miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/tracing-logger
+          key: miri
+
+      - name: Run Miri
+        working-directory: crates/tracing-logger
+        run: |
+          cargo miri test --lib --no-default-features -- \
+            --skip midnight_schedule_handles_spring_fall_gap_and_exact_boundary \
+            --skip midnight_archive_uses_current_local_day_at_exact_boundary \
+            --skip size_rotation_steps_are_bounded_by_keep \
+            --skip size_rotation_steps_ignore_unrepresentable_successor \
+            --skip rename_noreplace_rejects_existing_target_on_all_platforms \
+            --skip existing_compressed_target_is_not_overwritten \
+            --skip lock_sidecar_names_keep_the_configured_leaf_name \
+            --skip temp_cleanup_only_removes_own_purge_files \
+            --skip time_rotation_preserves_public_configuration_fields \
+            --skip reanchor_moves_expired_schedule_into_future \
+            --skip reanchor_uses_file_mtime_when_it_is_ahead_of_now
+
+  supply-chain:
+    name: Dependency and semver gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install audit tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-semver-checks
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/tracing-logger
+
+      - name: Check dependencies
+        working-directory: crates/tracing-logger
+        run: cargo deny check advisories bans licenses sources
+
+      - name: Check semver
+        working-directory: crates/tracing-logger
+        run: cargo semver-checks check-release

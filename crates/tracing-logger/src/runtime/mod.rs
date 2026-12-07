@@ -27,10 +27,12 @@ mod worker;
 use worker::{run_worker, Msg};
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -58,6 +60,18 @@ const PRODUCER_BATCH_DEFAULT: usize = 64;
 /// 按条数 + 字节双阈值截断.
 const BATCH_BYTES_MAX: usize = 4 * 1024 * 1024;
 
+/// 待补做移除关闭的容量上限.
+///
+/// 关闭消息不能在队列满时丢弃，但无限累积待关闭 sink 也会变成内存泄漏；
+/// 达到上限时拒绝新的替换，让调用方在 flush 后重试.
+const MAX_PENDING_CLOSES: usize = 1024;
+
+/// 尚未被 flush/close 屏障覆盖的退役表上限.
+///
+/// 退役表必须强引用到下一次屏障，否则旧 FileSink 的缓冲可能永远得不到 flush；
+/// 但连续改表不能无限保留旧表，达到上限时要求调用方先执行一次屏障.
+const MAX_RETIRED_TABLES: usize = 1024;
+
 /// 单条记录硬上限（结构体 + 正文 + 字段）.
 ///
 /// 没有上限时，一条异常消息（巨大 payload/堆栈）可以占满队列预算并长期驻留；
@@ -67,10 +81,20 @@ pub const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 /// 单次预格式化块的最大字节数（8 MiB）.
 pub const MAX_PREFORMATTED_BLOCK_BYTES: usize = 8 * 1024 * 1024;
 
-/// 记录进入队列的估算成本：结构体 + 正文 + 字段 key/字符串值.
+/// 记录进入队列的估算成本：结构体 + 正文 + 元数据 + 字段 key/字符串值.
 #[inline]
 fn record_cost(record: &Record) -> usize {
-    let mut cost = std::mem::size_of::<Record>().saturating_add(record.message.len());
+    let mut cost = std::mem::size_of::<Record>()
+        .saturating_add(record.message.len())
+        .saturating_add(record.metadata.target.len())
+        .saturating_add(
+            record
+                .metadata
+                .module_path
+                .as_ref()
+                .map_or(0, |text| text.len()),
+        )
+        .saturating_add(record.metadata.file.as_ref().map_or(0, |text| text.len()));
     for field in &record.fields {
         cost = cost
             .saturating_add(std::mem::size_of_val(field))
@@ -170,6 +194,28 @@ fn deadline_after(timeout: Duration) -> Instant {
         .unwrap_or_else(|| now + Duration::from_secs(10 * 365 * 24 * 3600))
 }
 
+/// 在共享 deadline 内尝试获取 mutex；超时返回 `None`.
+///
+/// 参数：`mutex` 是待获取的锁；`deadline` 是本次控制操作的绝对截止时间.
+/// 返回值：取得锁时返回 guard； Poison 时恢复内部状态，不会把一次 panic 变成永久阻塞.
+/// 原因：`std::sync::Mutex` 没有稳定版定时锁，close 必须用 try_lock 轮询把锁获取纳入预算.
+fn lock_with_deadline<'a, T>(mutex: &'a Mutex<T>, deadline: Instant) -> Option<MutexGuard<'a, T>> {
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                return Some(poisoned.into_inner());
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        let left = remaining(deadline);
+        if left.is_zero() {
+            return None;
+        }
+        thread::sleep(left.min(Duration::from_millis(1)));
+    }
+}
+
 /// 等待 Flush/Stop 的 ack，同时观察 writer 是否已退出.
 ///
 /// 返回值：`Some(ok)` 是 writer 的明确回复；`None` 表示 writer 已退出或 deadline 到期.
@@ -206,17 +252,37 @@ fn wait_for_ack(ack_rx: &Receiver<bool>, deadline: Instant, alive: &AtomicBool) 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SinkError {
     message: String,
+    successful_writes: usize,
 }
 
 impl SinkError {
     /// 用文本描述创建错误.
     ///
     /// 参数：`message` 是给运维看的失败原因.
-    /// 返回值：只携带文本的错误值.
+    /// 返回值：只携带文本且部分成功数为 0 的错误值.
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            successful_writes: 0,
         }
+    }
+
+    /// 返回批量写入在首个错误前成功接受的记录数.
+    ///
+    /// 自定义 sink 可在批量部分成功时通过 [`Self::with_successful_writes`] 补充计数；
+    /// 默认值为 0，表示错误没有提供可靠的部分成功信息.
+    #[must_use]
+    pub fn successful_writes(&self) -> usize {
+        self.successful_writes
+    }
+
+    /// 附加批量部分成功记录数并返回自身.
+    ///
+    /// 参数：`count` 是已经成功写入、但整批仍返回错误记录条数.
+    /// 返回值：带部分成功计数的错误.
+    pub fn with_successful_writes(mut self, count: usize) -> Self {
+        self.successful_writes = count;
+        self
     }
 }
 
@@ -261,10 +327,24 @@ pub trait Sink: Send + Sync {
     /// 默认逐条调用 [`Sink::write`]；
     /// 文件 sink 覆盖成一次缓冲写.
     fn write_batch(&self, records: &[&Record]) -> Result<(), SinkError> {
+        let mut first_error = None;
+        let mut written = 0usize;
         for record in records {
-            self.write(record)?;
+            match self.write(record) {
+                Ok(()) => written += 1,
+                Err(error) => {
+                    // 一条失败不能吞掉同批后续记录；返回首个错误供 runtime 计数，
+                    // 同时让每条记录都得到一次写出尝试.
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error.with_successful_writes(written)),
+            None => Ok(()),
+        }
     }
 
     /// 写一批连续记录，避免 runtime 先构造 `&[&Record]` 引用表.
@@ -286,10 +366,22 @@ pub trait Sink: Send + Sync {
     /// 默认实现逐行构造 `Record`；
     /// 内置文件/控制台 sink 覆盖为一次批量写.
     fn write_preformatted_block(&self, level: Level, block: &str) -> Result<(), SinkError> {
+        let mut first_error = None;
+        let mut written = 0usize;
         for line in block.lines() {
-            self.write(&Record::new(level, line))?;
+            match self.write(&Record::new(level, line)) {
+                Ok(()) => written += 1,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error.with_successful_writes(written)),
+            None => Ok(()),
+        }
     }
 
     /// 是否需要事件时间戳.
@@ -323,8 +415,19 @@ pub trait Sink: Send + Sync {
 /// 返回值：任一 sink 需要时间戳时为 `true`.
 /// 原因：纯文本文件/控制台 sink 不读时间戳，跳过生产者侧时钟读取；
 /// 自定义 sink 默认返回 `true`，不会因优化丢失时间信息.
-fn sinks_need_timestamps(sinks: &[SinkConfig]) -> bool {
-    sinks.iter().any(|config| config.sink.needs_timestamp())
+fn sinks_need_timestamps(sinks: &[SinkConfig]) -> Result<bool, String> {
+    let mut needed = false;
+    for config in sinks {
+        let current = panic::catch_unwind(AssertUnwindSafe(|| config.sink.needs_timestamp()))
+            .map_err(|_| {
+                format!(
+                    "sink {:?} needs_timestamp panicked; rejecting sink table",
+                    config.name
+                )
+            })?;
+        needed |= current;
+    }
+    Ok(needed)
 }
 
 /// sink 配置：名字、落点、级别区间和统计计数.
@@ -404,6 +507,164 @@ impl SinkConfig {
             panics: self.panics.load(Ordering::Relaxed),
         }
     }
+}
+
+/// 原子发布的 sink 表与生产者时间戳能力.
+///
+/// 两者必须同属一个 `ArcSwap` 快照：否则把“需要时间戳”的 sink 替换成纯文本 sink 时，
+/// 生产者可能先读到 `capture_timestamps=false`，后读到旧 sink 表，从而给旧 sink
+/// 写入 `UNIX_EPOCH` 占位时间戳.
+struct SinkTable {
+    /// 当前 sink 配置.
+    sinks: Vec<SinkConfig>,
+    /// 任一 sink 需要事件时间戳.
+    capture_timestamps: bool,
+    /// 表已退出当前发布；之后注册的生产者必须拒绝使用此表.
+    retired: AtomicBool,
+    /// 已加载此表但尚未完成发送的生产者数量.
+    ///
+    /// 注册与退役都使用 SeqCst 双向检查：生产者先加计数再读 retired，退役先写
+    /// retired 再读计数.两者必有一方看到另一方，避免加载旧表后 close 已执行.
+    producers: AtomicUsize,
+}
+
+impl SinkTable {
+    /// 从 sink 列表计算能力标志并构造原子快照.
+    ///
+    /// 参数：`sinks` 是待发布的完整 sink 表.
+    /// 返回值：能力查询全部成功时返回快照；任一 sink panic 时返回带名称的错误.
+    /// 原因：能力查询属于用户代码，不能让 panic 逃出配置线程或污染 `sinks_lock`.
+    fn try_new(sinks: Vec<SinkConfig>) -> Result<Self, String> {
+        let capture_timestamps = sinks_need_timestamps(&sinks)?;
+        Ok(Self {
+            sinks,
+            capture_timestamps,
+            retired: AtomicBool::new(false),
+            producers: AtomicUsize::new(0),
+        })
+    }
+
+    /// 注册一个旧表生产者；退役后的迟到加载返回 `None`.
+    fn register_producer(&self) -> Option<TableProducerGuard<'_>> {
+        self.producers.fetch_add(1, Ordering::SeqCst);
+        if self.retired.load(Ordering::SeqCst) {
+            self.producers.fetch_sub(1, Ordering::Release);
+            None
+        } else {
+            Some(TableProducerGuard { table: self })
+        }
+    }
+
+    /// 标记表退役，并等待已经注册的生产者完成发送.
+    ///
+    /// 返回值：没有在途生产者时为 `true`.
+    /// 原因：只加载 `Arc` 但尚未注册的生产者会被注册阶段的 retired 检查拒绝.
+    fn retire(&self) -> bool {
+        self.retired.store(true, Ordering::SeqCst);
+        self.producers.load(Ordering::SeqCst) == 0
+    }
+
+    /// 是否允许关闭移除 sink；有在途旧表记录时必须延迟到后续屏障.
+    fn producers_drained(&self) -> bool {
+        self.producers.load(Ordering::SeqCst) == 0
+    }
+}
+
+/// 旧表生产者 RAII 守卫；发送完成后释放，允许 writer 安全 close 旧 sink.
+struct TableProducerGuard<'a> {
+    table: &'a SinkTable,
+}
+
+impl Drop for TableProducerGuard<'_> {
+    fn drop(&mut self) {
+        // Release 发布此前的 channel 发送；退役方通过 SeqCst 读取取得 Acquire 语义.
+        self.table.producers.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// 逐个析构表内 sink，并隔离用户 `Drop` 的 panic.
+///
+/// 参数：`shared` 可用时累计错误与 panic 计数；`table` 是待释放的表快照.
+/// 返回值：所有实际析构均未 panic 时为 `true`.
+/// 原因：屏障消息和 final_tables 都可能持有最后一个表引用；
+/// 普通 `Vec<Arc<SinkTable>>` 的析构 panic 会在 ack 后杀死 writer，
+/// 或在展开期间因第二个 sink 析构 panic 导致二次 panic.
+fn drop_table_isolated(shared: Option<&Shared>, table: Arc<SinkTable>) -> bool {
+    let Ok(table) = Arc::try_unwrap(table) else {
+        return true;
+    };
+    let mut ok = true;
+    for config in table.sinks {
+        let sink = config.sink;
+        if panic::catch_unwind(AssertUnwindSafe(|| drop(sink))).is_err() {
+            config.errors.fetch_add(1, Ordering::Relaxed);
+            config.panics.fetch_add(1, Ordering::Relaxed);
+            if let Some(shared) = shared {
+                shared.write_errors.add(1);
+                shared.sink_panics.add(1);
+            }
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// flush/close 屏障持有的表集合.
+///
+/// 表集合在控制消息中跨线程移动，因此只保存 `Weak<Shared>` 用于析构计数；
+/// writer 在处理屏障时仍持有 `Shared`，可以正常升级.
+/// [`Self::finish`] 必须在发布 ack/最终结果前调用，确保析构失败计入本次屏障.
+struct BarrierTables {
+    shared: Weak<Shared>,
+    tables: Vec<Arc<SinkTable>>,
+}
+
+impl BarrierTables {
+    /// 用共享状态和表快照构造屏障守卫.
+    fn new(shared: Arc<Shared>, tables: Vec<Arc<SinkTable>>) -> Self {
+        Self {
+            shared: Arc::downgrade(&shared),
+            tables,
+        }
+    }
+
+    /// 返回本次屏障覆盖的只读表快照.
+    fn tables(&self) -> &[Arc<SinkTable>] {
+        &self.tables
+    }
+
+    /// 安全释放全部表快照，并返回析构是否全部成功.
+    ///
+    /// 重复调用是幂等的；正常路径在 ack 前调用，异常路径由 `Drop` 兜底.
+    fn finish(&mut self) -> bool {
+        let shared = self.shared.upgrade();
+        let mut ok = true;
+        for table in self.tables.drain(..) {
+            ok &= drop_table_isolated(shared.as_deref(), table);
+        }
+        ok
+    }
+}
+
+impl Drop for BarrierTables {
+    /// 兜底清理；不能在析构中再次 panic.
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+/// 已移除 sink 的延迟关闭请求.
+struct PendingClose {
+    /// 同一 sink 只保留一个请求，避免多次替换重复 close.
+    id: u64,
+    /// 保留配置以便沿用原来的错误/panic 计数器.
+    config: SinkConfig,
+}
+
+/// 与旧表关联的待关闭请求；退役后按表屏障判断能否执行.
+struct RetiredPendingClose {
+    table: Weak<SinkTable>,
+    pending: PendingClose,
 }
 
 /// 运行期/构造期共用的 sink 配置校验.
@@ -596,11 +857,28 @@ struct Shared {
     max_queued_bytes: usize,
     queue_budget: QueueBudget,
     rate_limit: Option<RateLimitState>,
-    sinks: ArcSwap<Vec<SinkConfig>>,
-    /// 当前 sink 表是否会读取事件时间戳.
-    /// 全为 `false` 时生产者跳过 `clock_gettime`；
-    /// 动态增删 sink 时由控制线程更新.
-    capture_timestamps: AtomicBool,
+    /// sink 表与时间戳能力原子发布；reader 不需要拿 `sinks_lock`.
+    sink_table: ArcSwap<SinkTable>,
+    /// 已退役但仍未被屏障覆盖的表强引用.
+    ///
+    /// 强引用保证旧 FileSink 的缓冲至少存活到一次 flush/close；
+    /// 数量受 `MAX_RETIRED_TABLES` 限制，屏障捕获时整体取走.
+    /// 与 pending_closes 一样只由 `sinks_lock` 保护；writer 只在锁内复制配置快照，
+    /// 调用 sink 前释放锁，锁顺序固定为 `sinks_lock`，不与其他锁嵌套.
+    retired_tables: Mutex<Vec<Arc<SinkTable>>>,
+    /// close 等待生产者归零后捕获的最终表快照.
+    ///
+    /// Stop 可能因队列满而无法入队；自动收尾仍需这些强引用才能覆盖已排空的旧表.
+    final_tables: Mutex<Option<BarrierTables>>,
+    /// 队列满或旧表生产者未排空时延后的移除关闭.
+    pending_closes: Mutex<Vec<RetiredPendingClose>>,
+    /// 已进入 close 回调、尚未完成的 sink 指针.
+    ///
+    /// 发布新表必须在 `sinks_lock` 内检查此集合；
+    /// 正在关闭的 sink 不允许重新加入，否则会出现“新表活跃但对象已关闭”的窗口.
+    closing_sinks: Mutex<HashSet<usize>>,
+    /// 延迟关闭请求 id，只在 `sinks_lock` 下分配.
+    next_close_id: AtomicU64,
     emitted: [[Counter; EMITTED_SHARDS]; 5],
     write_errors: Counter,
     sink_panics: Counter,
@@ -746,6 +1024,157 @@ impl Shared {
         true
     }
 
+    /// 取消新表仍持有的 sink 的待关闭请求；调用方必须持有 `sinks_lock`.
+    ///
+    /// 参数：`sinks` 是即将发布的新表.
+    /// 返回值：已取消的请求，调用方必须在释放 `sinks_lock` 后隔离析构.
+    /// 原因：pending close 与发布新表由同一把锁串行化；
+    /// 取消后 worker 不会再关闭已经重新活跃的 sink.
+    fn cancel_pending_closes_locked(&self, sinks: &[SinkConfig]) -> Vec<RetiredPendingClose> {
+        let mut canceled = Vec::new();
+        let mut pending = self
+            .pending_closes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in std::mem::take(&mut *pending) {
+            if sinks
+                .iter()
+                .any(|config| Arc::ptr_eq(&config.sink, &entry.pending.config.sink))
+            {
+                canceled.push(entry);
+            } else {
+                pending.push(entry);
+            }
+        }
+        canceled
+    }
+
+    /// 新表是否包含正在关闭的 sink；调用方必须持有 `sinks_lock`.
+    fn contains_closing_sink_locked(&self, sinks: &[SinkConfig]) -> bool {
+        let closing = self
+            .closing_sinks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sinks
+            .iter()
+            .any(|config| closing.contains(&(Arc::as_ptr(&config.sink) as *const () as usize)))
+    }
+
+    /// 隔离释放取消的 pending 请求，避免 sink `Drop` panic 逃出配置线程.
+    fn drop_canceled_closes(&self, canceled: Vec<RetiredPendingClose>) {
+        for entry in canceled {
+            if panic::catch_unwind(AssertUnwindSafe(|| drop(entry))).is_err() {
+                // 请求可能已 Drop 一半；此处只累计全局失败，不访问可能已移动的字段.
+                self.write_errors.add(1);
+                self.sink_panics.add(1);
+            }
+        }
+    }
+
+    /// 登记退役表及其延迟关闭请求；调用方必须持有 `sinks_lock`.
+    ///
+    /// 参数：`previous` 是刚被替换的表；`removed` 是新表不再持有的 sink.
+    /// 原因：退役表强引用到下一次屏障，保证旧表最后一条消息释放后，
+    /// 其 FileSink 缓冲仍会被 flush；pending 请求另行持有 sink 配置用于 close.
+    fn retire_table_locked(&self, previous: &Arc<SinkTable>, removed: Vec<SinkConfig>) {
+        previous.retire();
+        self.retired_tables
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Arc::clone(previous));
+        let mut pending = self
+            .pending_closes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for config in removed {
+            if pending
+                .iter()
+                .any(|entry| Arc::ptr_eq(&entry.pending.config.sink, &config.sink))
+            {
+                // 同一个 Arc 可以以不同名字出现在表中；关闭语义按对象身份去重，
+                // 保留首个配置及其计数器，避免后续屏障重复 close.
+                continue;
+            }
+            let id = self.next_close_id.fetch_add(1, Ordering::Relaxed);
+            // 极端多次热更新后回绕时跳过已占用 id，保持请求身份唯一.
+            let id = if pending.iter().any(|entry| entry.pending.id == id) {
+                self.next_close_id.fetch_add(1, Ordering::Relaxed)
+            } else {
+                id
+            };
+            pending.push(RetiredPendingClose {
+                table: Arc::downgrade(previous),
+                pending: PendingClose { id, config },
+            });
+        }
+    }
+
+    /// 捕获当前表与尚未被屏障覆盖的退役表强引用.
+    ///
+    /// 返回值：按表指针去重的快照，并从退役列表取走已覆盖表.
+    /// 原因：旧表最后一条消息可能在 Flush 处理前释放最后一个 `Arc`；
+    /// 仅靠弱引用会漏掉刚写完的旧 sink.控制消息携带快照，把保留期限制在一次屏障内.
+    fn capture_barrier_tables(&self) -> Vec<Arc<SinkTable>> {
+        let _guard = self
+            .sinks_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.capture_barrier_tables_locked()
+    }
+
+    /// `capture_barrier_tables` 的已锁版本；调用方必须持有 `sinks_lock`.
+    fn capture_barrier_tables_locked(&self) -> Vec<Arc<SinkTable>> {
+        let current = self.sink_table.load_full();
+        let mut tables = Vec::with_capacity(2);
+        let mut seen = HashSet::new();
+        if seen.insert(Arc::as_ptr(&current)) {
+            tables.push(current);
+        }
+        let retired = std::mem::take(
+            &mut *self
+                .retired_tables
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        for table in retired {
+            if seen.insert(Arc::as_ptr(&table)) {
+                tables.push(table);
+            }
+        }
+        tables
+    }
+
+    /// 收集屏障快照与待关闭 sink，并按 sink 指针去重.
+    ///
+    /// 参数：`tables` 是当前表与存活旧表的屏障快照.
+    /// 返回值：配置快照；调用方不得在持有 `sinks_lock` 时执行 sink I/O.
+    /// 原因：只看当前表会漏掉旧记录；跨表保留同一 sink 时重复调用会破坏幂等语义.
+    fn sink_configs_for_barrier(&self, tables: &[Arc<SinkTable>]) -> Vec<SinkConfig> {
+        let _guard = self
+            .sinks_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut configs = Vec::new();
+        let mut seen = HashSet::new();
+        for table in tables {
+            for config in &table.sinks {
+                if seen.insert(Arc::as_ptr(&config.sink)) {
+                    configs.push(config.clone());
+                }
+            }
+        }
+        let pending = self
+            .pending_closes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in pending.iter() {
+            if seen.insert(Arc::as_ptr(&entry.pending.config.sink)) {
+                configs.push(entry.pending.config.clone());
+            }
+        }
+        configs
+    }
+
     /// 生成只读健康快照.
     ///
     /// 参数：`pending` 是调用方读取的 channel 长度.
@@ -775,8 +1204,9 @@ impl Shared {
             write_errors: self.write_errors.get(),
             sink_panics: self.sink_panics.get(),
             sinks: self
-                .sinks
+                .sink_table
                 .load_full()
+                .sinks
                 .iter()
                 .map(SinkConfig::stats)
                 .collect(),
@@ -851,6 +1281,8 @@ pub struct RecordBatch {
     min_level: Option<Level>,
     max_cost: usize,
     levels: [u64; 5],
+    /// 本地上限拒绝的累计条数，供兼容的 `push` 调用方观测.
+    rejected: u64,
 }
 
 impl RecordBatch {
@@ -861,22 +1293,47 @@ impl RecordBatch {
 
     /// 创建带预留容量的批次.
     ///
-    /// 参数：`capacity` 是预计记录条数；
+    /// 参数：`capacity` 是预计记录条数，内部截断到 `BATCH_MAX`.
     /// 返回值：已预留槽位的批次.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            records: Vec::with_capacity(capacity),
+            records: Vec::with_capacity(capacity.min(BATCH_MAX)),
             bytes: 0,
             min_level: None,
             max_cost: 0,
             levels: [0; 5],
+            rejected: 0,
         }
     }
 
-    /// 追加一条记录；
-    /// 参数 `record`，返回无.
+    /// 在本地条数、字节和单条上限内追加一条记录.
+    ///
+    /// 参数：`record` 是待追加记录，拒绝时由函数 Drop 回收.
+    /// 返回：无；拒绝时增加 [`Self::rejected`] 计数，批次保持不变.
+    /// 原因：保留原 `push` 签名以避免破坏公共 API；需要立即处理拒绝时使用
+    /// [`Self::try_push`].
     pub fn push(&mut self, record: Record) {
+        if !self.try_push(record) {
+            self.rejected = self.rejected.saturating_add(1);
+        }
+    }
+
+    /// 尝试在本地条数、字节和单条上限内追加一条记录.
+    ///
+    /// 参数：`record` 是待追加记录，拒绝时由函数 Drop 回收.
+    /// 返回值：接受时为 `true`；超过 `BATCH_MAX`、`BATCH_BYTES_MAX` 或
+    /// `MAX_RECORD_BYTES` 时为 `false`，批次保持不变.
+    /// 原因：公开入口也必须执行有界策略，否则本地 Vec 可无限增长并在提交时
+    /// 绕过运行时 `max_queued_bytes`.
+    pub fn try_push(&mut self, record: Record) -> bool {
         let cost = record_cost(&record);
+        let byte_limit = BATCH_BYTES_MAX;
+        if cost > MAX_RECORD_BYTES
+            || self.records.len() >= BATCH_MAX
+            || self.bytes.saturating_add(cost) > byte_limit
+        {
+            return false;
+        }
         self.bytes = self.bytes.saturating_add(cost);
         self.min_level = Some(match self.min_level {
             Some(level) => level.min(record.level),
@@ -885,6 +1342,7 @@ impl RecordBatch {
         self.max_cost = self.max_cost.max(cost);
         self.levels[record.level.index()] = self.levels[record.level.index()].saturating_add(1);
         self.records.push(record);
+        true
     }
 
     /// 当前待提交条数.
@@ -902,9 +1360,20 @@ impl RecordBatch {
         self.bytes
     }
 
-    /// 清空记录并保留容量.
+    /// 本地上限拒绝的累计条数；`clear()` 不清零，便于复用批次时观测丢失.
+    pub fn rejected(&self) -> u64 {
+        self.rejected
+    }
+
+    /// 清空记录并保留正常批次容量.
+    ///
+    /// 原因：`Vec::clear` 不会释放分配；若曾通过内部慢路径装入异常大的批次，
+    /// 永久保留其容量会让复用对象变成隐形的长期内存占用.
     pub fn clear(&mut self) {
         self.records.clear();
+        if self.records.capacity() > BATCH_MAX {
+            self.records = Vec::with_capacity(BATCH_MAX);
+        }
         self.bytes = 0;
         self.min_level = None;
         self.max_cost = 0;
@@ -937,11 +1406,6 @@ pub struct BatchProducer {
     batch: RecordBatch,
     batch_size: usize,
     accepted: usize,
-    /// 本地缓存的级别阈值；每批提交时刷新.
-    ///
-    /// 每条记录读自己的字段而不是共享 `AtomicI32`，
-    /// `Logger::set_level` 的变化最多延迟一个批次生效.
-    level: Level,
 }
 
 impl BatchProducer {
@@ -952,53 +1416,79 @@ impl BatchProducer {
     /// - `batch_size`：触发自动提交的条数，内部限制在 `1..=BATCH_MAX`.
     fn new(logger: Logger, batch_size: usize) -> Self {
         let batch_size = batch_size.clamp(1, BATCH_MAX);
-        let level = logger.level();
         Self {
             batch: RecordBatch::with_capacity(batch_size),
             logger,
             batch_size,
             accepted: 0,
-            level,
         }
+    }
+
+    /// 在本地字节上限内追加记录；需要先提交旧批次时返回 `false`.
+    ///
+    /// 参数：`cost` 是待追加记录的估算成本.
+    /// 返回值：记录可放入当前本地批次时为 `true`.
+    /// 原因：空批次同样不能接受超过 `max_queued_bytes` 的单条记录，否则同一记录
+    /// 经 `BatchProducer` 会被接受、经 `Logger::log_record` 却被拒绝.
+    fn can_push(&self, cost: usize) -> bool {
+        let byte_limit = BATCH_BYTES_MAX.min(self.logger.shared.max_queued_bytes);
+        cost <= MAX_RECORD_BYTES
+            && cost <= byte_limit
+            && (self.batch.is_empty() || self.batch.bytes().saturating_add(cost) <= byte_limit)
+    }
+
+    /// 追加一条已构造记录并执行本地预算与自动提交.
+    ///
+    /// 参数：`record` 是待缓冲记录.
+    /// 返回值：通过级别和单条大小检查时为 `true`.
+    fn push_record(&mut self, record: Record) -> bool {
+        let cost = record_cost(&record);
+        if !self.can_push(cost) {
+            return false;
+        }
+        if !self.batch.is_empty()
+            && self.batch.bytes().saturating_add(cost)
+                > BATCH_BYTES_MAX.min(self.logger.shared.max_queued_bytes)
+        {
+            let _ = self.flush();
+        }
+        if !self.batch.try_push(record) {
+            return false;
+        }
+        if self.batch.len() >= self.batch_size {
+            let _ = self.flush();
+        }
+        true
     }
 
     /// 追加一条文本记录；target 自动使用 logger 名.
     ///
     /// 参数：`level` 是级别；
     /// `message` 是已渲染文本.
-    /// 返回值：低于本地缓存的级别阈值时为 `false`；
+    /// 返回值：低于当前级别阈值、超过单条上限或关停时为 `false`；
     /// 否则记录进入本地批次（可能同时触发一次批量提交）.
-    /// 阈值每批提交时从 logger 刷新，
-    /// 因此 `Logger::set_level` 的变化最多延迟一个批次.
+    /// 阈值每次从 logger 原子读取，`Logger::set_level` 对下一条记录立即生效.
     pub fn log(&mut self, level: Level, message: impl Into<Arc<str>>) -> bool {
-        if level < self.level {
+        if !self.logger.enabled(level) {
             return false;
         }
-        self.batch.push(Record::new_with_target(
+        self.push_record(Record::new_with_target(
             level,
             message,
             Arc::clone(&self.logger.target),
-        ));
-        if self.batch.len() >= self.batch_size {
-            let _ = self.flush();
-        }
-        true
+        ))
     }
 
     /// 追加一条已构造记录.
     ///
     /// 参数：`record` 是完整记录，调用方负责 target/timestamp.
-    /// 返回值：低于本地缓存的级别阈值时为 `false`；
+    /// 返回值：低于当前级别阈值、超过单条上限或关停时为 `false`；
     /// 否则进入本地批次.
     pub fn log_record(&mut self, record: Record) -> bool {
-        if record.level < self.level {
+        if !self.logger.enabled(record.level) {
             return false;
         }
-        self.batch.push(record);
-        if self.batch.len() >= self.batch_size {
-            let _ = self.flush();
-        }
-        true
+        self.push_record(record)
     }
 
     /// 提交当前本地批次.
@@ -1008,7 +1498,6 @@ impl BatchProducer {
     pub fn flush(&mut self) -> usize {
         let sent = self.logger.log_batch(&mut self.batch);
         self.accepted = self.accepted.saturating_add(sent);
-        self.level = self.logger.level();
         sent
     }
 
@@ -1157,7 +1646,7 @@ impl LoggerBuilder {
             }
         }
         let (tx, rx) = bounded::<Msg>(self.queue_size);
-        let capture_timestamps = sinks_need_timestamps(&self.sinks);
+        let sink_table = SinkTable::try_new(self.sinks).map_err(BuildError::InvalidSink)?;
         let shared = Arc::new(Shared {
             id: NEXT_LOGGER_ID.fetch_add(1, Ordering::Relaxed),
             name: Arc::from(self.name),
@@ -1175,8 +1664,12 @@ impl LoggerBuilder {
             max_queued_bytes,
             queue_budget: QueueBudget::new(),
             rate_limit: self.rate_limit.map(RateLimitState::new),
-            sinks: ArcSwap::from_pointee(self.sinks),
-            capture_timestamps: AtomicBool::new(capture_timestamps),
+            sink_table: ArcSwap::from_pointee(sink_table),
+            retired_tables: Mutex::new(Vec::new()),
+            final_tables: Mutex::new(None),
+            pending_closes: Mutex::new(Vec::new()),
+            closing_sinks: Mutex::new(HashSet::new()),
+            next_close_id: AtomicU64::new(1),
             emitted: std::array::from_fn(|_| std::array::from_fn(|_| Counter::new())),
             write_errors: Counter::new(),
             sink_panics: Counter::new(),
@@ -1295,15 +1788,19 @@ impl Logger {
         if !self.level_allows(level) {
             return false;
         }
-        // 级别已在构造记录前过滤，避免关闭级别仍然采样时间戳/构造 Arc.
+        // 先固定 sink 代，再转换消息；消息转换可能执行用户代码并触发运行期改表.
+        let table = self.shared.sink_table.load_full();
+        let Some(_table_guard) = table.register_producer() else {
+            return false;
+        };
         let message: Arc<str> = message.into();
         let target = Arc::clone(&self.target);
-        let record = if self.shared.capture_timestamps.load(Ordering::Relaxed) {
+        let record = if table.capture_timestamps {
             Record::new_with_target(level, message, target)
         } else {
             Record::new_with_target_at(level, message, target, SystemTime::UNIX_EPOCH)
         };
-        self.enqueue_record_unchecked(record)
+        self.enqueue_record_unchecked(record, Arc::clone(&table))
     }
 
     /// 追加一条静态字面量记录，target 自动使用 logger 名.
@@ -1323,13 +1820,17 @@ impl Logger {
             return false;
         }
         let message = crate::record::intern_static(message);
+        let table = self.shared.sink_table.load_full();
+        let Some(_table_guard) = table.register_producer() else {
+            return false;
+        };
         let target = Arc::clone(&self.target);
-        let record = if self.shared.capture_timestamps.load(Ordering::Relaxed) {
+        let record = if table.capture_timestamps {
             Record::new_with_target(level, message, target)
         } else {
             Record::new_with_target_at(level, message, target, SystemTime::UNIX_EPOCH)
         };
-        self.enqueue_record_unchecked(record)
+        self.enqueue_record_unchecked(record, Arc::clone(&table))
     }
 
     /// 入队一条已构造记录.
@@ -1348,15 +1849,20 @@ impl Logger {
         if !self.level_allows(record.level) {
             return false;
         }
-        self.enqueue_record_unchecked(record)
+        let table = self.shared.sink_table.load_full();
+        let Some(_table_guard) = table.register_producer() else {
+            return false;
+        };
+        self.enqueue_record_unchecked(record, Arc::clone(&table))
     }
 
     /// 已通过级别过滤的单条记录入队实现.
-    fn enqueue_record_unchecked(&self, record: Record) -> bool {
-        if is_writer_for(self.shared.id) {
-            // sink 在 writer 内回写同一个 logger.
-            // 入队只在队列未满时安全；
-            // 一旦满，writer 会等待自己.
+    ///
+    /// 调用方必须已经注册表生产者；消息转换可能执行用户代码，注册必须先于它.
+    fn enqueue_record_unchecked(&self, record: Record, table: Arc<SinkTable>) -> bool {
+        if is_writer_thread() {
+            // 任意 logger 的 writer 都不得向其他 logger 同步入队；
+            // 两个已满队列互相等待会形成跨 logger 永久死锁.
             return false;
         }
         let cost = record_cost(&record);
@@ -1371,7 +1877,7 @@ impl Logger {
             return false;
         }
         let level = record.level;
-        let sent = self.tx.send(Msg::Record(record, cost));
+        let sent = self.tx.send(Msg::Record(record, cost, Arc::clone(&table)));
         self.shared.end_produce(shard);
         match sent {
             Ok(()) => {
@@ -1396,22 +1902,29 @@ impl Logger {
     /// 预格式化块把整块作为一条消息，生产者成本降为一次预算预留 + 一次发送.
     /// sink 仍逐行转义，块内行数由 `str::lines()` 计算，末尾换行不会产生额外空行.
     pub fn log_preformatted_block(&self, level: Level, block: impl Into<String>) -> usize {
-        let block = block.into();
+        let mut block = block.into();
         let lines = block.lines().count();
         if lines == 0 || !self.level_allows(level) {
             return 0;
         }
-        // 先排除 writer 重入，避免限流等待/配额消耗发生在注定被拒绝的调用上.
-        if is_writer_for(self.shared.id) {
+        // 先排除 writer 重入与必然超过记录预算的块，避免限流等待发生在注定失败的调用上.
+        if is_writer_thread() || lines > self.shared.queue_capacity.saturating_add(BATCH_MAX) {
             return 0;
         }
+        // 调用方可能复用超大 String；只按 len 计费会漏掉仍然驻留的 capacity.
+        // 入队前压缩到精确大小，使预算、队列消息与实际内存占用一致.
+        block.shrink_to_fit();
+        let table = self.shared.sink_table.load_full();
+        let Some(_table_guard) = table.register_producer() else {
+            return 0;
+        };
         if block.len() > MAX_PREFORMATTED_BLOCK_BYTES || !self.shared.wait_rate(lines) {
             return 0;
         }
         let Some(shard) = self.shared.begin_produce() else {
             return 0;
         };
-        let cost = block.len().saturating_add(lines.saturating_mul(32));
+        let cost = block.capacity().saturating_add(lines.saturating_mul(32));
         if !self.shared.reserve_records_blocking(lines, cost) {
             self.shared.end_produce(shard);
             return 0;
@@ -1421,6 +1934,7 @@ impl Logger {
             block,
             lines,
             cost,
+            table: Arc::clone(&table),
         };
         let sent = self.tx.send(message);
         self.shared.end_produce(shard);
@@ -1453,14 +1967,18 @@ impl Logger {
     /// 每批独立预留预算，单批失败不会拖累后续批次.
     fn log_many_inner(&self, records: impl IntoIterator<Item = Record>) -> usize {
         let mut accepted = 0usize;
-        let mut batch = Vec::with_capacity(BATCH_MAX);
+        // 单次 log_many 只提交一条时，预分配 BATCH_MAX 会凭空占用数百倍内存；
+        // 从小容量开始，让 Vec 按实际记录数增长，入队时再转成精确容量的 Box 切片.
+        let mut batch = Vec::new();
         let mut bytes = 0usize;
         let mut levels = [0u64; 5];
-        for record in records {
+        let mut records = records.into_iter();
+        while !self.shared.closed.load(Ordering::Acquire) {
+            // 必须在 next() 之前检查，关闭时连无限迭代器的第一条都不拉取.
+            let Some(record) = records.next() else {
+                break;
+            };
             if !self.level_allows(record.level) {
-                continue;
-            }
-            if self.shared.closed.load(Ordering::Acquire) {
                 continue;
             }
             let cost = record_cost(&record);
@@ -1470,7 +1988,7 @@ impl Logger {
             if !batch.is_empty()
                 && (batch.len() >= BATCH_MAX || bytes.saturating_add(cost) > BATCH_BYTES_MAX)
             {
-                let outgoing = std::mem::replace(&mut batch, Vec::with_capacity(BATCH_MAX));
+                let outgoing = std::mem::take(&mut batch);
                 accepted += self.enqueue_batch(outgoing, bytes, levels);
                 bytes = 0;
                 levels = [0; 5];
@@ -1573,9 +2091,15 @@ impl Logger {
         if count == 0 {
             return 0;
         }
-        if is_writer_for(self.shared.id) {
+        if is_writer_thread() {
             return 0;
         }
+        // Box 切片容量恰好等于记录数；Vec 的备用槽位不再进入队列并绕过字节预算.
+        let batch = batch.into_boxed_slice();
+        let table = self.shared.sink_table.load_full();
+        let Some(_table_guard) = table.register_producer() else {
+            return 0;
+        };
         if !self.shared.wait_rate(count) {
             return 0;
         }
@@ -1586,7 +2110,7 @@ impl Logger {
             self.shared.end_produce(shard);
             return 0;
         }
-        let sent = self.tx.send(Msg::Batch(batch, cost));
+        let sent = self.tx.send(Msg::Batch(batch, cost, Arc::clone(&table)));
         self.shared.end_produce(shard);
         match sent {
             Ok(()) => {
@@ -1621,9 +2145,11 @@ impl Logger {
         }
         let deadline = deadline_after(timeout);
         let (ack_tx, ack_rx) = bounded(1);
+        let tables = self.shared.capture_barrier_tables();
+        let tables = BarrierTables::new(Arc::clone(&self.shared), tables);
         if self
             .tx
-            .send_timeout(Msg::Flush(ack_tx), remaining(deadline))
+            .send_timeout(Msg::Flush(ack_tx, tables), remaining(deadline))
             .is_err()
         {
             return false;
@@ -1642,11 +2168,11 @@ impl Logger {
         if is_writer_for(self.shared.id) {
             return false;
         }
-        let _guard = self
-            .shared
-            .stop_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // deadline 必须早于两把配置锁的获取，否则 close(Duration::ZERO) 仍可能无限等待.
+        let deadline = deadline_after(timeout);
+        let Some(_guard) = lock_with_deadline(&self.shared.stop_lock, deadline) else {
+            return false;
+        };
         if self.shared.stopped.load(Ordering::Acquire) {
             // 幂等调用必须返回第一次关停的真实结果；
             // 否则失败过一次的 close 会被后续
@@ -1657,18 +2183,28 @@ impl Logger {
         // 先置位再释放锁，避免“检查通过后 close 已开始”导致新 sink 永远不会收到
         // flush/close。这里必须在同一把锁内完成 closed 发布.
         {
-            let _sinks_guard = self
-                .shared
-                .sinks_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(_sinks_guard) = lock_with_deadline(&self.shared.sinks_lock, deadline) else {
+                return false;
+            };
             self.shared.closed.store(true, Ordering::SeqCst);
         }
-        let deadline = deadline_after(timeout);
         if !self.shared.wait_for_producers(deadline) {
             // 仍有生产者停在临界区；
             // 不投 Stop，避免它们随后入队的记录丢失.
             return false;
+        }
+        {
+            // 生产者已归零，此后不会再有旧表记录入队；捕获最终快照供自动收尾使用.
+            let Some(_sinks_guard) = lock_with_deadline(&self.shared.sinks_lock, deadline) else {
+                return false;
+            };
+            let tables = self.shared.capture_barrier_tables_locked();
+            *self
+                .shared
+                .final_tables
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some(BarrierTables::new(Arc::clone(&self.shared), tables));
         }
         self.shared.stop_requested.store(true, Ordering::Release);
         let (ack_tx, ack_rx) = bounded(1);
@@ -1676,7 +2212,6 @@ impl Logger {
             // 队列满时不要阻塞在 send 上：把完整 timeout 留给 writer 排空队列并自行收尾.
             loop {
                 if !self.shared.alive.load(Ordering::Acquire) {
-                    self.shared.stopped.store(true, Ordering::Release);
                     return self.shared.finished_ok.load(Ordering::Acquire);
                 }
                 if Instant::now() >= deadline {
@@ -1687,16 +2222,13 @@ impl Logger {
         }
         match wait_for_ack(&ack_rx, deadline, &self.shared.alive) {
             Some(ok) => {
-                // ack 已到：ok=false 表示 flush/close 失败，必须如实返回 false；
-                // 但 writer 已经不会再接受记录，stopped 仍置位，后续 close 直接返回该结果.
-                self.shared.stopped.store(true, Ordering::Release);
+                // 只有 writer 在发布 finished_ok 后才能发布 stopped；这里不再抢写 stopped.
                 ok
             }
             None => {
                 // ack 丢失但 writer 已退出：用 finished_ok 判断它是否真的完成 flush/close，
                 // 不能仅凭 alive=false 就报成功.
                 if !self.shared.alive.load(Ordering::Acquire) {
-                    self.shared.stopped.store(true, Ordering::Release);
                     self.shared.finished_ok.load(Ordering::Acquire)
                 } else {
                     false
@@ -1706,7 +2238,7 @@ impl Logger {
     }
 
     /// 动态添加 sink；
-    /// 名字重复时返回 false，不改变现有 sink 表.
+    /// 名字重复、sink 正在关闭或退役表达到上限时返回 false，不改变现有 sink 表.
     ///
     /// 构造期的 `LoggerBuilder` 已经拒绝重名；
     /// 运行期必须保持同样约束，否则统计、
@@ -1720,39 +2252,66 @@ impl Logger {
         if sink_config_error(&config).is_some() {
             return false;
         }
-        let _guard = self
+        // 能力查询会执行用户代码，必须在 sinks_lock 外完成；
+        // 否则 needs_timestamp 重入 add_sink/set_sinks 会递归获取同一把非重入锁.
+        let Ok(needs_timestamp) = sinks_need_timestamps(std::slice::from_ref(&config)) else {
+            return false;
+        };
+        let guard = self
             .shared
             .sinks_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // 已经进入 close 后不能挂新 sink：writer 可能已经做过 close 快照，新 sink 永远
         // 不会收到 write/flush/close，等于泄漏资源.
+        // 能力查询期间 close 可能已经完成，因此取得锁后必须重新检查.
         if self.shared.closed.load(Ordering::Acquire) || !self.shared.alive.load(Ordering::Acquire)
         {
             return false;
         }
-        if self
-            .shared
+        let current = self.shared.sink_table.load_full();
+        if current
             .sinks
-            .load()
             .iter()
             .any(|existing| existing.name == config.name)
         {
             return false;
         }
-        let needs_timestamp = config.sink.needs_timestamp();
-        // 先开启时间戳再发布新表：
-        // 看到新 sink 的生产者必须已经知道不能跳过采样.
-        if needs_timestamp {
-            self.shared
-                .capture_timestamps
-                .store(true, Ordering::Relaxed);
+        if self
+            .shared
+            .contains_closing_sink_locked(std::slice::from_ref(&config))
+        {
+            // writer 已开始 close 同一个 Arc；此时发布会让新表指向已关闭对象.
+            return false;
         }
-        self.shared.sinks.rcu(move |current| {
-            let mut next = current.as_ref().clone();
-            next.push(config.clone());
-            Arc::new(next)
-        });
+        if self
+            .shared
+            .retired_tables
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+            >= MAX_RETIRED_TABLES
+        {
+            return false;
+        }
+        let canceled = self
+            .shared
+            .cancel_pending_closes_locked(std::slice::from_ref(&config));
+        let mut next_sinks = current.sinks.clone();
+        next_sinks.push(config);
+        let next = SinkTable {
+            sinks: next_sinks,
+            capture_timestamps: current.capture_timestamps || needs_timestamp,
+            retired: AtomicBool::new(false),
+            producers: AtomicUsize::new(0),
+        };
+        // 能力标志与 sink 列表在同一个快照里发布；看到新 sink 的生产者
+        // 不可能再读到旧的“不需要时间戳”能力.
+        // 回调可能已经重入修改过表，所以这里发布的是加锁后最新表加上本配置.
+        let previous = self.shared.sink_table.swap(Arc::new(next));
+        self.shared.retire_table_locked(&previous, Vec::new());
+        drop(guard);
+        self.shared.drop_canceled_closes(canceled);
         true
     }
 
@@ -1763,8 +2322,9 @@ impl Logger {
         let _ = self.try_add_sink(config);
     }
 
-    /// 替换 sink 表；
-    /// 被移除的 sink **不会**被关闭.
+    /// 替换 sink 表；替换操作本身**不会**关闭被移除的 sink.
+    /// 已入队旧表记录仍会写出，并由后续 flush/最终 close 屏障覆盖；
+    /// 旧表全部释放后，不会仅因这次替换而 close 它.
     ///
     /// `Sink` 允许被多个 logger clone 共享；
     /// 由本 logger 关闭一个仍被其它 logger 使用的
@@ -1773,7 +2333,8 @@ impl Logger {
     /// [`Self::set_sinks_with_close_removed`]，或自行在合适时机 close.
     ///
     /// 返回值：表是否已替换；
-    /// writer 线程内调用、logger 已关停或表内重名时返回 false.
+    /// writer 线程内调用、logger 已关停、表内重名、待关闭请求或退役表达到上限、
+    /// 或新表包含正在关闭的 sink 时返回 false.
     pub fn set_sinks(&self, sinks: Vec<SinkConfig>) -> bool {
         self.replace_sinks(sinks, false)
     }
@@ -1783,7 +2344,8 @@ impl Logger {
     /// 只应在调用方确认这些 sink 由本 logger **独占**时使用；
     /// 共享 sink 会被一并关闭.
     /// close 通过 writer 控制消息执行，避免调用线程与在途写批次并发 close；
-    /// 队列满且 writer 仍存活时本次 close 会被跳过（返回 true 只表示表已替换）.
+    /// 队列满或旧表仍有生产者时关闭会进入 pending，在后续 flush/close 重试.
+    /// 返回值只表示表已替换，不表示被移除 sink 已经关闭.
     pub fn set_sinks_with_close_removed(&self, sinks: Vec<SinkConfig>) -> bool {
         self.replace_sinks(sinks, true)
     }
@@ -1793,21 +2355,12 @@ impl Logger {
     /// 参数：`sinks` 是新 sink 表；
     /// `close_removed` 是否把被移除的 sink 交给 writer close.
     /// 返回值：表替换成功为 `true`；
-    /// writer 内调用、已关停或重名时返回 `false`.
-    /// 并发：持有 `sinks_lock` 做校验与发布，读路径（writer）通过 `ArcSwap` 无锁读取；
-    /// 不在锁内做 I/O 或等待 writer.
+    /// writer 内调用、已关停、重名、待关闭请求或退役表达到上限、
+    /// 或新表包含正在关闭的 sink 时返回 `false`.
+    /// 并发：配置校验与能力查询在锁外完成，`sinks_lock` 只串行化关停复核与发布；
+    /// 读路径（writer）通过 `ArcSwap` 无锁读取，不在锁内做 I/O 或等待 writer.
     fn replace_sinks(&self, sinks: Vec<SinkConfig>, close_removed: bool) -> bool {
-        if is_writer_for(self.shared.id) {
-            return false;
-        }
-        let _guard = self
-            .shared
-            .sinks_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // close 后替换 sink 表会让新 sink 逃过 close 快照，直接拒绝.
-        if self.shared.closed.load(Ordering::Acquire) || !self.shared.alive.load(Ordering::Acquire)
-        {
+        if is_writer_for(self.shared.id) || sinks.is_empty() {
             return false;
         }
         // 运行期替换必须维持构造期同样的重名约束；
@@ -1819,30 +2372,81 @@ impl Logger {
                 return false;
             }
         }
-        let next = Arc::new(sinks);
-        // 先更新能力标志再发布新表：
-        // 看到新 sink 的生产者必须已经知道是否需要采样时间戳.
-        self.shared
-            .capture_timestamps
-            .store(sinks_need_timestamps(&next), Ordering::Relaxed);
-        let previous = self.shared.sinks.swap(Arc::clone(&next));
-        if close_removed {
-            for old in previous.iter() {
-                if next.iter().any(|kept| Arc::ptr_eq(&kept.sink, &old.sink)) {
-                    continue;
-                }
-                // 交给 writer：当前批次写完后再 close，避免与在途写并发.
-                // 队列满但 writer 仍存活时跳过（资源由调用方/后续 flush 处理）；
-                // writer 已退出时调用线程 close 是安全的（不会再有人写）.
-                if self
-                    .tx
-                    .try_send(Msg::CloseSink(Arc::clone(&old.sink)))
-                    .is_err()
-                    && !self.shared.alive.load(Ordering::Acquire)
-                {
-                    let _ = old.sink.close();
-                }
+        // needs_timestamp 是用户回调，可能重入本 logger 的配置 API；
+        // 在锁外查询，取得锁后再基于最新状态决定是否发布.
+        let Ok(capture_timestamps) = sinks_need_timestamps(&sinks) else {
+            return false;
+        };
+        let guard = self
+            .shared
+            .sinks_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // close 后替换 sink 表会让新 sink 逃过 close 快照，直接拒绝.
+        // 能力查询期间 close 可能已经完成，因此取得锁后必须重新检查.
+        if self.shared.closed.load(Ordering::Acquire) || !self.shared.alive.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if self.shared.contains_closing_sink_locked(&sinks) {
+            // 与 try_add_sink 一致：正在关闭的 Arc 不能重新成为活跃 sink.
+            return false;
+        }
+        if self
+            .shared
+            .retired_tables
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+            >= MAX_RETIRED_TABLES
+        {
+            return false;
+        }
+        let next = Arc::new(SinkTable {
+            sinks,
+            capture_timestamps,
+            retired: AtomicBool::new(false),
+            producers: AtomicUsize::new(0),
+        });
+        let previous = self.shared.sink_table.load_full();
+        let mut removed = Vec::new();
+        for old in &previous.sinks {
+            if next
+                .sinks
+                .iter()
+                .any(|kept| Arc::ptr_eq(&kept.sink, &old.sink))
+            {
+                continue;
             }
+            if close_removed {
+                removed.push(old.clone());
+            }
+        }
+        if close_removed
+            && self
+                .shared
+                .pending_closes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len()
+                .saturating_add(removed.len())
+                > MAX_PENDING_CLOSES
+        {
+            // 必须在发布前拒绝，不能先换表再发现无处保存关闭请求.
+            return false;
+        }
+        let previous = self.shared.sink_table.swap(next);
+        // 先退役再登记强表与 pending；新加载旧表的生产者会被 SeqCst 注册检查拒绝.
+        // 已注册生产者释放前，writer 的 pending close 只会重试、不会提前关闭.
+        self.shared.retire_table_locked(&previous, removed);
+        let canceled = self
+            .shared
+            .cancel_pending_closes_locked(&self.shared.sink_table.load_full().sinks);
+        drop(guard);
+        self.shared.drop_canceled_closes(canceled);
+        if close_removed {
+            // 控制消息只是唤醒手段；权威状态在 pending 中，满队列时不会丢关闭.
+            let _ = self.tx.try_send(worker::Msg::CloseSink(0));
         }
         true
     }
@@ -1857,14 +2461,62 @@ impl Logger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::sync::OnceLock;
+
+    // Miri 隔离模式不提供真实时钟，带时间戳的用例留在普通测试中.
+    #[cfg(not(miri))]
+    #[test]
+    fn record_cost_includes_metadata_strings() {
+        let record = Record::new_with_target(Level::Info, "message", Arc::from("target"))
+            .with_location(
+                Some(Arc::from("module")),
+                Some(Arc::from("file.rs")),
+                Some(1),
+            );
+        assert_eq!(
+            record_cost(&record),
+            std::mem::size_of::<Record>()
+                + "message".len()
+                + "target".len()
+                + "module".len()
+                + "file.rs".len()
+        );
+    }
+
+    #[test]
+    fn retired_table_rejects_late_producers() {
+        let table = SinkTable::try_new(vec![SinkConfig::new("null", Arc::new(NullSink))])
+            .expect("valid table");
+        let producer = table.register_producer().expect("active table");
+        assert!(!table.retire());
+        assert!(table.register_producer().is_none());
+        assert!(!table.producers_drained());
+        drop(producer);
+        assert!(table.producers_drained());
+    }
+
+    #[test]
+    fn oversized_batch_capacity_is_released_by_clear() {
+        let mut batch = RecordBatch {
+            records: Vec::with_capacity(BATCH_MAX * 4),
+            bytes: 0,
+            min_level: None,
+            max_cost: 0,
+            levels: [0; 5],
+            rejected: 0,
+        };
+        batch.clear();
+        assert!(batch.records.capacity() <= BATCH_MAX);
+    }
 
     #[test]
     fn rate_limit_window_is_atomic_and_resets_each_second() {
         let limit = RateLimitState::new(2);
-        assert!(limit.allow_n(100, 2));
-        assert!(!limit.allow_n(100, 1));
-        assert!(limit.allow_n(101, 2));
-        assert!(!limit.allow_n(101, 1));
+        assert!(limit.allow_n_at_elapsed(100, 2));
+        assert!(!limit.allow_n_at_elapsed(100, 1));
+        assert!(limit.allow_n_at_elapsed(101, 2));
+        assert!(!limit.allow_n_at_elapsed(101, 1));
     }
 
     #[test]
@@ -1883,5 +2535,190 @@ mod tests {
         fn write(&self, _record: &Record) -> Result<(), SinkError> {
             Ok(())
         }
+    }
+
+    struct ReentrantCapabilitySink {
+        logger: Arc<OnceLock<Logger>>,
+        nested_sink: Arc<NullSink>,
+        nested_added: Arc<AtomicBool>,
+    }
+
+    impl Sink for ReentrantCapabilitySink {
+        fn needs_timestamp(&self) -> bool {
+            let added = self
+                .logger
+                .get()
+                .expect("logger is initialized")
+                .try_add_sink(SinkConfig::new("nested", self.nested_sink.clone()));
+            self.nested_added.store(added, Ordering::Release);
+            true
+        }
+
+        fn write(&self, _record: &Record) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    // Miri 不模拟真实线程调度；该回归用 channel 屏障验证死锁，留在普通测试.
+    #[cfg(not(miri))]
+    #[test]
+    fn sink_capability_query_can_reenter_sink_configuration() {
+        for replace in [false, true] {
+            let logger = LoggerBuilder::new("capability-reentry")
+                .add_sink(SinkConfig::new("null", Arc::new(NullSink)))
+                .build()
+                .expect("build logger");
+            let slot = Arc::new(OnceLock::new());
+            assert!(slot.set(logger.clone()).is_ok());
+            let nested_added = Arc::new(AtomicBool::new(false));
+            let reentrant = Arc::new(ReentrantCapabilitySink {
+                logger: Arc::clone(&slot),
+                nested_sink: Arc::new(NullSink),
+                nested_added: Arc::clone(&nested_added),
+            });
+            let operation_logger = logger.clone();
+            let (done_tx, done_rx) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let changed = if replace {
+                    operation_logger.set_sinks(vec![SinkConfig::new("reentrant", reentrant)])
+                } else {
+                    operation_logger.try_add_sink(SinkConfig::new("reentrant", reentrant))
+                };
+                done_tx.send(changed).expect("send result");
+            });
+            assert!(
+                done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("nested sink query deadlocked"),
+                "sink configuration was rejected"
+            );
+            worker.join().expect("configuration worker");
+            assert!(nested_added.load(Ordering::Acquire));
+            let names: Vec<_> = logger
+                .snapshot()
+                .sinks
+                .into_iter()
+                .map(|stat| stat.name)
+                .collect();
+            assert_eq!(
+                names,
+                if replace {
+                    vec!["reentrant"]
+                } else {
+                    vec!["null", "nested", "reentrant"]
+                }
+            );
+            assert!(logger.close(Duration::from_secs(5)));
+        }
+    }
+
+    struct DropPanicSink {
+        started: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+        writes: AtomicUsize,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Sink for DropPanicSink {
+        fn write(&self, _record: &Record) -> Result<(), SinkError> {
+            if self.writes.fetch_add(1, Ordering::AcqRel) == 0 {
+                let _ = self.started.send(());
+                let _ = self.release.lock().expect("release lock").recv();
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for DropPanicSink {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+            panic!("intentional sink Drop panic");
+        }
+    }
+
+    #[test]
+    fn barrier_table_drop_isolates_multiple_sink_panics() {
+        let drops_a = Arc::new(AtomicUsize::new(0));
+        let drops_b = Arc::new(AtomicUsize::new(0));
+        let make_sink = |drops: Arc<AtomicUsize>| {
+            let (started_tx, _started_rx) = mpsc::channel();
+            let (_release_tx, release_rx) = mpsc::channel();
+            Arc::new(DropPanicSink {
+                started: started_tx,
+                release: Mutex::new(release_rx),
+                writes: AtomicUsize::new(0),
+                drops,
+            })
+        };
+        let table = SinkTable::try_new(vec![
+            SinkConfig::new("a", make_sink(Arc::clone(&drops_a))),
+            SinkConfig::new("b", make_sink(Arc::clone(&drops_b))),
+        ])
+        .expect("valid table");
+
+        assert!(!drop_table_isolated(None, Arc::new(table)));
+        assert_eq!(drops_a.load(Ordering::Acquire), 1);
+        assert_eq!(drops_b.load(Ordering::Acquire), 1);
+    }
+
+    #[derive(Default)]
+    struct StringCaptureSink(Mutex<Vec<String>>);
+
+    impl Sink for StringCaptureSink {
+        fn write(&self, record: &Record) -> Result<(), SinkError> {
+            self.0
+                .lock()
+                .expect("capture lock")
+                .push(record.message.to_string());
+            Ok(())
+        }
+    }
+
+    // Miri 不模拟真实线程调度；该回归用阻塞 writer 验证 Drop panic 隔离.
+    #[cfg(not(miri))]
+    #[test]
+    fn old_sink_table_drop_panic_does_not_discard_later_records() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let old = Arc::new(DropPanicSink {
+            started: started_tx,
+            release: Mutex::new(release_rx),
+            writes: AtomicUsize::new(0),
+            drops: Arc::clone(&drops),
+        });
+        let capture = Arc::new(StringCaptureSink::default());
+        let logger = LoggerBuilder::new("drop-panic")
+            .add_sink(SinkConfig::new("old", old.clone()))
+            .build()
+            .expect("build logger");
+
+        assert!(logger.log(Level::Info, "block"));
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("writer did not enter old sink");
+        assert!(logger.log(Level::Info, "old-tail"));
+        assert!(logger.set_sinks(vec![SinkConfig::new("new", capture.clone())]));
+        drop(old);
+        release_tx.send(()).expect("release writer");
+
+        assert!(logger.log(Level::Info, "must-survive"));
+        // 退役表强引用保留到屏障；析构 panic 在 ack 前被隔离并计入本次 flush.
+        assert!(!logger.flush(Duration::from_secs(5)));
+        assert_eq!(
+            drops.load(Ordering::Acquire),
+            1,
+            "old sink was not dropped: {:?}",
+            logger.snapshot()
+        );
+        assert_eq!(
+            *capture.0.lock().expect("capture lock"),
+            vec!["must-survive".to_string()]
+        );
+        let snapshot = logger.snapshot();
+        assert_eq!(snapshot.emitted.iter().sum::<u64>(), 3);
+        assert!(snapshot.sink_panics >= 1);
+        assert!(snapshot.write_errors >= 1);
+        assert!(logger.close(Duration::from_secs(5)));
     }
 }

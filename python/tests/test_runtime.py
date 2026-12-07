@@ -13,6 +13,7 @@ import os
 import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,7 @@ if str(_PACKAGE_ROOT) not in sys.path:
 import tracing_logger as tl
 from tracing_logger import lock as lock_module
 from tracing_logger import registry as registry_module
+from tracing_logger import runtime as runtime_module
 
 
 @pytest.fixture(autouse=True)
@@ -336,3 +338,71 @@ def test_loggers_can_include_live_runtimes(tmp_path):
     assert tl.shutdown(timeout=10)
     assert not runtime.closed
     runtime.shutdown(timeout=10)
+
+
+def test_runtime_shutdown_base_exception_preserves_reclaim_state(
+    tmp_path, monkeypatch
+):
+    """关停被 KeyboardInterrupt 打断时不能撤销 GC 兜底或挂起后续等待者."""
+    runtime = tl.Runtime(_config(tmp_path, "interrupted-scope"))
+    runtime.logger()
+
+    with monkeypatch.context() as patch:
+        def interrupt_stop(*_args, **_kwargs):
+            raise KeyboardInterrupt
+
+        patch.setattr(registry_module, "_stop_runtimes", interrupt_stop)
+        with pytest.raises(KeyboardInterrupt):
+            runtime.shutdown(timeout=0)
+
+    assert runtime._finalizer.alive
+    assert runtime._shutdown_event.is_set()
+    assert runtime._reclaim.runtimes
+    del runtime
+    gc.collect()
+
+
+def test_runtime_weak_set_snapshot_is_serialized_with_add(tmp_path, monkeypatch):
+    """Runtime 创建与弱集合快照互斥，避免并发迭代时集合大小变化."""
+    iteration_started = threading.Event()
+    resume_iteration = threading.Event()
+    creator_finished = threading.Event()
+    errors: list[BaseException] = []
+
+    class PausingWeakSet(weakref.WeakSet):
+        def __iter__(self):
+            iteration_started.set()
+            if not resume_iteration.wait(5):
+                raise TimeoutError("test did not resume weak-set iteration")
+            return super().__iter__()
+
+    monkeypatch.setattr(runtime_module, "_RUNTIMES", PausingWeakSet())
+
+    def snapshot() -> None:
+        try:
+            tl.loggers(include_runtimes=True)
+        except BaseException as error:  # pragma: no cover - 失败时给断言用
+            errors.append(error)
+
+    def create_runtime() -> None:
+        runtime = tl.Runtime(_config(tmp_path, "concurrent-scope"))
+        runtime.shutdown(timeout=10)
+        creator_finished.set()
+
+    snapshot_thread = threading.Thread(target=snapshot)
+    snapshot_thread.start()
+    assert iteration_started.wait(5)
+    creator_thread = threading.Thread(target=create_runtime)
+    creator_thread.start()
+    try:
+        # 旧实现没有快照锁，创建线程会在迭代暂停期间直接修改 WeakSet.
+        assert not creator_finished.wait(0.2)
+    finally:
+        resume_iteration.set()
+        snapshot_thread.join(timeout=10)
+        creator_thread.join(timeout=10)
+
+    assert not snapshot_thread.is_alive()
+    assert not creator_thread.is_alive()
+    assert not errors
+    assert creator_finished.is_set()

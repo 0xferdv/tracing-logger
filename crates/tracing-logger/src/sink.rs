@@ -13,8 +13,11 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(all(target_os = "linux", feature = "io-uring")))]
+use std::sync::atomic::Ordering;
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -57,6 +60,10 @@ const TEMP_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 /// 每条记录两次 `BufWriter::write_all`；
 /// 256 KiB 足以摊薄调用开销，又不会形成大内存峰值.
 const ROTATION_BUFFER_MAX: usize = 256 * 1024;
+/// 用户可配置的单 sink 缓冲上限；与单条记录上限一致，避免配置错误触发 OOM.
+const MAX_FILE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+/// 可重放待写缓冲的硬上限；持续写失败时拒绝新记录而不是无限增长.
+const MAX_REPLAY_BUFFER_BYTES: usize = crate::runtime::MAX_RECORD_BYTES + 64 * 1024;
 /// 轮转失败后的重试间隔.
 /// 失败期间继续写当前文件，不能让“归档改名失败”演变成
 /// “之后每条记录都失败”：磁盘/权限/杀软锁文件可能在数秒内自行恢复，而日志不能停.
@@ -65,12 +72,39 @@ const ROTATION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// 跨进程协调锁等待超过该秒数时告警（锁本身仍然阻塞等待，不丢日志）.
 const SLOW_COORDINATION_SECONDS: Duration = Duration::from_secs(1);
 
+/// 文件 sink 的无锁健康快照.
+///
+/// 字段由写路径原子发布；健康查询不需要等待持锁的磁盘 I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileSinkHealth {
+    /// 实际后端标签：`unopened`/`buffered`/`io_uring`/`iocp`.
+    pub io_backend: &'static str,
+    /// 成功轮转次数.
+    pub rollover_count: u64,
+    /// 轮转失败次数.
+    pub rollover_errors: u64,
+    /// 当前逻辑字节数，包含尚未 flush 的正文.
+    pub size: u64,
+}
+
+#[derive(Default)]
+struct FileSinkHealthState {
+    io_backend: AtomicU8,
+    rollover_count: AtomicU64,
+    rollover_errors: AtomicU64,
+    size: AtomicU64,
+}
+
 /// 单文件 sink 的写入状态.
 ///
 /// 所有状态都只在持锁期间访问：文件句柄、轮转计划、缓冲与压缩任务.
 /// 轮转、归档清理和
 /// 压缩都在 `&mut self` 上发生，因此这里不需要内部可变性，也不会出现半轮转状态.
 pub struct FileSinkInner {
+    /// 构造进程 PID；用于阻止 fork 子进程 Drop 刷新继承的父进程缓冲.
+    owner_pid: u32,
+    /// 无锁健康状态，与 writer 状态分离.
+    health: Arc<FileSinkHealthState>,
     /// 当前活动文件路径.
     pub path: PathBuf,
     /// `None` 表示单文件追加，不轮转.
@@ -120,6 +154,9 @@ pub struct FileSinkInner {
     writer: Option<WriterBackend>,
     /// 无轮转路径的复用编码缓冲，避免每批分配.
     scratch: Vec<u8>,
+    /// 测试注入：下一次 `write_buffer` 返回错误，用于验证迭代器尾部不被丢弃.
+    #[cfg(test)]
+    fail_next_write_buffer: bool,
     /// 当前活动文件已写字节数（含行尾）；
     /// 用于大小轮转判断.
     size: u64,
@@ -210,9 +247,23 @@ impl FileSinkInner {
         if buffer_size == 0 {
             return Err("buffer_size must be > 0".to_string());
         }
+        if buffer_size > MAX_FILE_BUFFER_BYTES {
+            return Err(format!(
+                "buffer_size must be <= {MAX_FILE_BUFFER_BYTES} bytes"
+            ));
+        }
         if path.as_os_str().is_empty() {
             return Err("log path must not be empty".to_string());
         }
+        // 相对路径在构造时固定到当前目录；否则进程 chdir 后会切换输出文件，
+        // 却继续持有旧目录的协调锁.
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()
+                .map_err(|error| format!("failed to resolve log path: {error}"))?
+                .join(path)
+        };
         if line_break.is_empty() {
             return Err(
                 "line_break must not be empty (records would be concatenated without separators)"
@@ -230,6 +281,8 @@ impl FileSinkInner {
             }
         }
         Ok(Self {
+            owner_pid: std::process::id(),
+            health: Arc::new(FileSinkHealthState::default()),
             path,
             rotation,
             line_break,
@@ -246,6 +299,8 @@ impl FileSinkInner {
             compression_sources: Vec::new(),
             writer: None,
             scratch: Vec::new(),
+            #[cfg(test)]
+            fail_next_write_buffer: false,
             size: 0,
             rollover_count: 0,
             rollover_errors: 0,
@@ -257,6 +312,116 @@ impl FileSinkInner {
             coordination: None,
             archive_namespace: None,
         })
+    }
+
+    /// 返回不依赖内部 Mutex 的健康快照.
+    ///
+    /// 返回：后端标签、轮转计数与逻辑大小.
+    /// 原因：磁盘 I/O 可能持锁数十秒，监控查询不能因此阻塞.
+    pub fn health_snapshot(&self) -> FileSinkHealth {
+        let labels = ["unopened", "buffered", "io_uring", "iocp"];
+        let index = self.health.io_backend.load(Ordering::Acquire) as usize;
+        FileSinkHealth {
+            io_backend: labels[index.min(labels.len() - 1)],
+            rollover_count: self.health.rollover_count.load(Ordering::Relaxed),
+            rollover_errors: self.health.rollover_errors.load(Ordering::Relaxed),
+            size: self.health.size.load(Ordering::Relaxed),
+        }
+    }
+
+    /// 当前是否为 fork 子进程.
+    ///
+    /// 返回：构造后进程 ID 改变时为 `true`.
+    /// 原因：子进程不能刷新或 join 父进程遗留的 I/O 状态.
+    pub fn is_inherited_after_fork(&self) -> bool {
+        self.owner_pid != std::process::id()
+    }
+
+    /// 更新逻辑大小并发布无锁健康快照.
+    fn set_size(&mut self, size: u64) {
+        self.size = size;
+        self.publish_size();
+    }
+
+    /// 发布当前逻辑大小；健康查询不获取 writer 锁.
+    fn publish_size(&self) {
+        self.health.size.store(
+            self.size.saturating_add(self.scratch.len() as u64),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// 确保当前 writer 仍指向配置路径对应的活动文件.
+    ///
+    /// 参数：无.
+    /// 返回：路径可打开且身份一致时为 `Ok(())`.
+    /// 错误：路径打不开或身份校验失败.
+    /// 原因：显式 flush/close 也必须先检查身份，否则会把缓冲写进已 unlink 的旧 inode.
+    fn ensure_writer_matches_path(&mut self) -> std::io::Result<()> {
+        if self.writer.is_none() {
+            self.open()?;
+        }
+        #[cfg(windows)]
+        let snapshot = match path_snapshot(&self.path) {
+            Ok(snapshot) => Some(snapshot),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        #[cfg(not(windows))]
+        let snapshot = match fs::metadata(&self.path) {
+            Ok(metadata) => Some((metadata.len(), path_identity(&metadata, &self.path))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let Some((_len, path_identity)) = snapshot else {
+            return self.reopen_after_external_rotation();
+        };
+        let handle_identity = self.writer.as_ref().and_then(WriterBackend::identity);
+        if path_identity.is_some() && handle_identity.is_some() && path_identity != handle_identity
+        {
+            return self.reopen_after_external_rotation();
+        }
+        Ok(())
+    }
+
+    /// 把可重放缓冲交给当前后端，并只移除已确认写出的前缀.
+    ///
+    /// 错误：写入或刷新失败时保留尚未提交的字节，供下次重试.
+    fn flush_pending(&mut self) -> std::io::Result<()> {
+        if self.scratch.is_empty() {
+            return Ok(());
+        }
+        self.ensure_writer_matches_path()?;
+        let (persisted, write_error, flush_error) = {
+            let writer = self
+                .writer
+                .as_mut()
+                .ok_or_else(|| io::Error::other("log file is not open"))?;
+            let (submitted, write_error) = writer.write_prefix(&self.scratch);
+            let (persisted, flush_error) = if writer.needs_drain() {
+                let (persisted, flush_error) = writer.flush_prefix();
+                (completed_after_write(submitted, persisted), flush_error)
+            } else {
+                let flush_error = if write_error.is_none() {
+                    writer.flush().err()
+                } else {
+                    None
+                };
+                (submitted, flush_error)
+            };
+            (persisted, write_error, flush_error)
+        };
+        let persisted = persisted.min(self.scratch.len());
+        self.size = self.size.saturating_add(persisted as u64);
+        self.scratch.drain(..persisted);
+        self.publish_size();
+        if let Some(error) = write_error {
+            return Err(error);
+        }
+        if let Some(error) = flush_error {
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// 设置文件 I/O 后端.
@@ -381,18 +546,18 @@ impl FileSinkInner {
             .as_ref()
             .cloned()
             .ok_or_else(|| io::Error::other("log coordination lock is not initialized"))?;
-        let lock_started = Instant::now();
-        let _guard = CoordinationGuard::acquire(coordination.as_ref())?;
-        // 协调锁没有超时（丢日志比等待更糟），但持锁方被挂起时这里会静默等待；
-        // 把长等待暴露成告警，至少让运维知道有其他进程卡住了.
-        let waited = lock_started.elapsed();
-        if waited >= SLOW_COORDINATION_SECONDS {
-            self.warn(format!(
-                "waited {:.1}s for the cross-process log lock ({}); another process may be stuck or the filesystem is slow",
-                waited.as_secs_f64(),
-                self.path.display()
-            ));
-        }
+        let mut warned_second = 0u64;
+        let _guard = CoordinationGuard::acquire_with_warning(&coordination, |waited| {
+            let second = waited.as_secs();
+            if second >= SLOW_COORDINATION_SECONDS.as_secs() && second > warned_second {
+                warned_second = second;
+                self.warn(format!(
+                    "waited {:.1}s for the cross-process log lock ({}); another process may be stuck or the filesystem is slow",
+                    waited.as_secs_f64(),
+                    self.path.display()
+                ));
+            }
+        })?;
         self.sync_with_disk()?;
         self.write_iter_locked(texts)
     }
@@ -410,62 +575,76 @@ impl FileSinkInner {
             || self.writer.as_ref().is_some_and(WriterBackend::needs_drain)
     }
 
+    /// 保留首个错误，同时允许后续记录继续尝试写出.
+    fn remember_first_error(first_error: &mut Option<io::Error>, error: io::Error) {
+        if first_error.is_none() {
+            *first_error = Some(error);
+        }
+    }
+
     /// 协调锁内执行实际写入（调用方已持有锁并完成长度重定位）.
     fn write_iter_locked<'a, I>(&mut self, texts: I) -> std::io::Result<()>
     where
         I: Iterator<Item = &'a str>,
     {
         let flush = self.batch_needs_flush();
+        let mut first_error = None;
 
         if self.rotation.is_none() {
-            self.scratch.clear();
-            // scratch 跨批复用；首次按 BufWriter 容量预留一次即可，
-            // 不再为每批先扫描一遍所有消息求总长度（高吞吐下这是纯重复内存读）.
+            // scratch 同时是可重放的待写缓冲：身份变化时丢弃旧句柄而不是先 flush 到
+            // 已 unlink 的 inode；新文件打开后完整重放，第一条缓冲记录不会丢失.
             if self.scratch.capacity() == 0 {
                 self.scratch.reserve(self.buffer_size);
             }
             for text in texts {
+                let payload = text.len().saturating_add(self.line_break.len());
+                if self.scratch.len().saturating_add(payload) > MAX_REPLAY_BUFFER_BYTES {
+                    if let Err(error) = self.flush_pending() {
+                        Self::remember_first_error(&mut first_error, error);
+                    }
+                }
+                if self.scratch.len().saturating_add(payload) > MAX_REPLAY_BUFFER_BYTES {
+                    // 有界重放契约：持久写失败时不能无限保留后续记录；
+                    // 返回错误明确报告本批未完整接受，而不是静默吞掉迭代器尾部.
+                    Self::remember_first_error(
+                        &mut first_error,
+                        io::Error::other(
+                            "pending log buffer is full after a write failure; record rejected to keep memory bounded",
+                        ),
+                    );
+                    continue;
+                }
                 self.scratch.extend_from_slice(text.as_bytes());
                 self.scratch.extend_from_slice(&self.line_break);
             }
-            let written = self.scratch.len() as u64;
-            let result = match self.writer.as_mut() {
-                Some(writer) => writer.write_all(&self.scratch),
-                None => Ok(()),
-            };
-            if let Err(error) = result {
-                // 部分写失败时 size 已不可信；
-                // 按磁盘实际长度重算，避免后续轮转阈值偏移.
-                self.resync_size();
-                return Err(error);
-            }
-            self.size = self.size.saturating_add(written);
-            if flush || self.sync_each_batch {
-                self.flush_writer()?;
+            self.publish_size();
+            if flush || self.sync_each_batch || self.scratch.len() >= self.buffer_size.max(1024) {
+                if let Err(error) = self.flush_pending() {
+                    self.resync_size();
+                    Self::remember_first_error(&mut first_error, error);
+                }
             }
             if self.sync_each_batch {
-                self.sync_batch()?;
+                if let Err(error) = self.sync_batch() {
+                    Self::remember_first_error(&mut first_error, error);
+                }
             }
-            return Ok(());
+            return match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
         }
-
-        // 轮转路径：每批只取一次时钟；
-        // 大小阈值仍逐条精确判断，但把连续可写的行先攒进
-        // 复用缓冲，达到 256 KiB 或需要轮转时再一次写出.
-        // 原先每条记录两次 write_all，
-        // 在 1M+ 条/秒时 BufWriter 调用开销会明显拖慢 writer.
+        // 上一批部分写失败时，scratch 保留未提交后缀；本批必须从该后缀继续，
+        // 不能在入口清空，否则错误返回后仍会静默丢失日志.
+        // 轮转路径每批只取一次时钟；大小阈值仍逐条精确判断.
         let now = now_secs();
         let now_instant = Instant::now();
-        // 上一次轮转失败后先写当前文件；
-        // 退避窗口内不再尝试 rename.
-        // 否则大小/时间轮转
-        // 的“仍然该切”判断会让每条记录都重复一次失败的 rename.
+        // 上一次轮转失败后先写当前文件；退避窗口内不再尝试 rename.
         let mut rotation_allowed = self
             .rotation_retry_at
             .is_none_or(|retry_at| now_instant >= retry_at);
         let mut buffer = std::mem::take(&mut self.scratch);
-        buffer.clear();
-        let result = (|| -> std::io::Result<()> {
+        let result = {
             for text in texts {
                 let payload = text.len().saturating_add(self.line_break.len());
                 let payload_u64 = payload as u64;
@@ -480,32 +659,66 @@ impl FileSinkInner {
                         })
                         .unwrap_or(false);
                 if should_roll {
-                    self.write_buffer(&mut buffer)?;
-                    self.rollover()?;
+                    if let Err(error) = self.write_buffer(&mut buffer) {
+                        Self::remember_first_error(&mut first_error, error);
+                    } else if let Err(error) = self.rollover() {
+                        Self::remember_first_error(&mut first_error, error);
+                    }
                     // rollover 因“目标已存在/rename 失败”跳过时会设置退避窗口.
                     // 本批剩余记录不再逐条重试，否则一次失败会放大成每条一次 rename.
                     if self.rotation_retry_at.is_some() {
                         rotation_allowed = false;
                     }
                 } else if buffer.len().saturating_add(payload) > ROTATION_BUFFER_MAX {
-                    self.write_buffer(&mut buffer)?;
+                    if let Err(error) = self.write_buffer(&mut buffer) {
+                        Self::remember_first_error(&mut first_error, error);
+                    }
+                }
+                if buffer.len().saturating_add(payload) > MAX_REPLAY_BUFFER_BYTES {
+                    if let Err(error) = self.write_buffer(&mut buffer) {
+                        Self::remember_first_error(&mut first_error, error);
+                    }
+                    if buffer.len().saturating_add(payload) > MAX_REPLAY_BUFFER_BYTES {
+                        Self::remember_first_error(
+                            &mut first_error,
+                            io::Error::other(
+                                "pending rotation buffer is full after a write failure; record rejected to keep memory bounded",
+                            ),
+                        );
+                        continue;
+                    }
                 }
                 buffer.extend_from_slice(text.as_bytes());
                 buffer.extend_from_slice(&self.line_break);
                 if buffer.len() >= ROTATION_BUFFER_MAX {
-                    self.write_buffer(&mut buffer)?;
+                    if let Err(error) = self.write_buffer(&mut buffer) {
+                        Self::remember_first_error(&mut first_error, error);
+                    }
                 }
             }
-            self.write_buffer(&mut buffer)?;
+            if let Err(error) = self.write_buffer(&mut buffer) {
+                Self::remember_first_error(&mut first_error, error);
+            }
             if flush || self.sync_each_batch {
-                self.flush_writer()?;
+                if let Err(error) = self.flush_writer() {
+                    Self::remember_first_error(&mut first_error, error);
+                }
             }
             if self.sync_each_batch {
-                self.sync_batch()?;
+                if let Err(error) = self.sync_batch() {
+                    Self::remember_first_error(&mut first_error, error);
+                }
             }
-            Ok(())
-        })();
+            match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        };
         self.scratch = buffer;
+        self.publish_size();
+        if result.is_err() {
+            self.resync_size();
+        }
         result
     }
 
@@ -549,9 +762,10 @@ impl FileSinkInner {
             return self.reopen_after_external_rotation();
         }
         if let Some(writer) = self.writer.as_mut() {
-            writer.sync_size(len, &mut self.size)?;
+            writer.sync_size(len, &mut self.size, 0)?;
+            self.publish_size();
         } else {
-            self.size = len;
+            self.set_size(len);
         }
         Ok(())
     }
@@ -563,8 +777,9 @@ impl FileSinkInner {
     /// 使输掉轮转竞争的进程永远认定自己该轮转、每秒重试一次；
     /// 重锚后它按新文件的下一个边界继续，与获胜进程收敛到同一时间表.
     fn reopen_after_external_rotation(&mut self) -> io::Result<()> {
-        // close_stream 先 flush 旧句柄，已缓冲的数据仍写进旧文件，不会丢.
-        self.close_stream()?;
+        // 旧句柄可能指向已 unlink 的 inode；绝不能把可重放缓冲 flush 到旧文件.
+        // 后端在本批开始前已排空，这里直接丢弃句柄并保留 scratch.
+        drop(self.writer.take());
         self.reanchor_on_open = true;
         let result = self.open();
         if result.is_err() {
@@ -580,25 +795,30 @@ impl FileSinkInner {
         if buffer.is_empty() {
             return Ok(());
         }
-        let written = buffer.len() as u64;
-        let result = match self.writer.as_mut() {
-            Some(writer) => writer.write_all(buffer),
+        #[cfg(test)]
+        if self.fail_next_write_buffer {
+            self.fail_next_write_buffer = false;
+            return Err(io::Error::other("injected write failure"));
+        }
+        let (written, error) = match self.writer.as_mut() {
+            Some(writer) => writer.write_buffer_prefix(buffer),
             None => return Err(io::Error::other("log file is not open")),
         };
-        if let Err(error) = result {
-            // 部分写失败：文件可能已有半行，size 以磁盘实际长度为准.
+        let written = written.min(buffer.len());
+        buffer.drain(..written);
+        self.set_size(self.size.saturating_add(written as u64));
+        if let Some(error) = error {
+            // 部分写失败：size 只增加确认完成的前缀，剩余缓冲由调用方保留.
             self.resync_size();
             return Err(error);
         }
-        self.size = self.size.saturating_add(written);
-        buffer.clear();
         Ok(())
     }
 
     /// 写失败后按文件实际长度重算 size（部分写会使增量记账失真）.
     fn resync_size(&mut self) {
         if let Ok(metadata) = fs::metadata(&self.path) {
-            self.size = metadata.len();
+            self.set_size(metadata.len());
         }
     }
 
@@ -657,7 +877,7 @@ impl FileSinkInner {
                 &self.path,
             )?)?));
         }
-        if self.compression.is_some() && self.archive_namespace.is_none() {
+        if self.rotation.is_some() && self.archive_namespace.is_none() {
             self.archive_namespace = Some(Arc::new(SharedFileLock::open(archive_namespace_path(
                 &self.path,
             )?)?));
@@ -678,7 +898,7 @@ impl FileSinkInner {
             }
         }
         let metadata = fs::metadata(&self.path).ok();
-        self.size = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
+        self.set_size(metadata.as_ref().map(|meta| meta.len()).unwrap_or(0));
         if let Some(rotation) = self.rotation.as_mut() {
             let started_at = metadata
                 .as_ref()
@@ -716,7 +936,7 @@ impl FileSinkInner {
             // 旧文件可能由更宽松的 umask 创建；
             // 打开后统一收紧.权限收紧失败不能静默：
             // 否则日志可能保持全局可读，监控/审计需要知道这一降级.
-            if let Err(error) = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600)) {
+            if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
                 self.warn(format!(
                     "failed to restrict log file permissions to 0600: {} - {error}",
                     self.path.display()
@@ -724,6 +944,15 @@ impl FileSinkInner {
             }
         }
         self.writer = Some(self.open_writer(file)?);
+        let backend = match self.writer.as_ref() {
+            Some(WriterBackend::Buffered(_)) => 1,
+            #[cfg(all(target_os = "linux", feature = "io-uring"))]
+            Some(WriterBackend::Uring(_)) => 2,
+            #[cfg(windows)]
+            Some(WriterBackend::Iocp(_)) => 3,
+            None => 0,
+        };
+        self.health.io_backend.store(backend, Ordering::Release);
         Ok(())
     }
 
@@ -760,7 +989,7 @@ impl FileSinkInner {
         #[cfg(windows)]
         {
             if self.io_backend != IoBackend::Buffered {
-                match crate::iocp::IocpWriter::new(&self.path) {
+                match crate::iocp::IocpWriter::new(&file) {
                     Ok(writer) => return Ok(WriterBackend::Iocp(Box::new(writer))),
                     Err(error) => {
                         self.warn(format!(
@@ -801,6 +1030,7 @@ impl FileSinkInner {
         // `flush()` 是用户和测试依赖的屏障：归档压缩仍在写/rename 时不能返回.
         // 写路径本身不阻塞.
         self.collect_compression(true);
+        self.flush_pending()?;
         self.flush_writer()?;
         self.sync_writer()
     }
@@ -823,10 +1053,21 @@ impl FileSinkInner {
     }
     /// 只 flush 并关闭文件句柄，不等待归档压缩（供 rollover 内部使用）.
     fn close_stream(&mut self) -> io::Result<()> {
-        let Some(mut writer) = self.writer.take() else {
-            return Ok(());
+        let pending = match self.flush_pending() {
+            Err(error) if !self.scratch.is_empty() => {
+                // 保留 writer 和未写后缀，故障恢复后 close_checked 可以重试.
+                self.warn(format!(
+                    "failed to flush while closing log file (pending bytes retained for retry): {} - {error}",
+                    self.path.display()
+                ));
+                return Err(error);
+            }
+            other => other,
         };
-        let mut result = writer.flush();
+        let Some(mut writer) = self.writer.take() else {
+            return pending;
+        };
+        let mut result = pending.and_then(|()| writer.flush());
         if result.is_ok() && self.sync_on_flush {
             result = writer.sync_data();
         }
@@ -896,7 +1137,10 @@ impl FileSinkInner {
                 "archive compression failed (source kept): {} - {error}",
                 archive.display()
             )),
-            Err(_) => self.warn("archive compression thread panicked (source kept; retried before the next rotation)".to_string()),
+            Err(_) => self.warn(
+                "archive compression thread panicked (plaintext source kept; no automatic retry)"
+                    .to_string(),
+            ),
         }
     }
 
@@ -988,8 +1232,7 @@ impl FileSinkInner {
                 let result = (|| -> io::Result<(PathBuf, PathBuf)> {
                     // 必须通过持锁句柄读取：Windows 的字节范围锁对同一文件的其他
                     // 句柄同样生效，按路径重新打开会在第一个字节处报 ERROR_LOCK_VIOLATION.
-                    let (temporary, target) =
-                        codec.compress_to_temp(&thread_path, source_lock.file())?;
+                    let temporary = codec.compress_to_temp(&thread_path, source_lock.file())?;
                     // 提交阶段与所有进程的轮转共用协调锁：生成 `.N.gz` 与移除明文名
                     // 必须对“扫描归档 → 移位 → 新建活动文件”的整个序列原子，
                     // 否则轮转可能按旧快照移位，随后压缩用同编号覆盖另一个归档，
@@ -1003,14 +1246,9 @@ impl FileSinkInner {
                         // 同样会被阻塞.
                         let lock = SharedFileLock::open(&namespace_path)?;
                         let _commit = CoordinationGuard::acquire(&lock)?;
-                        Compression::finalize_temp(&temporary, &target)?;
+                        let target = temporary.commit()?;
                         rename_to_purge(&thread_path).map(|purge| (target, purge))
                     })();
-                    if commit.is_err() {
-                        // finalize 失败路径通常会自己清理；
-                        // 协调锁获取失败等早期错误需要在这里兜底.
-                        let _ = fs::remove_file(&temporary);
-                    }
                     commit
                 })();
                 // 锁必须在改名之后、删除之前释放：改名才是让源归档从轮转命名空间
@@ -1057,6 +1295,36 @@ impl FileSinkInner {
     ///
     /// 旧实现直接 `?` 返回，且不推进轮转状态，导致一次 rename 失败之后所有记录
     /// 都会重新判定“该轮转”并再次失败，文件 sink 永久停写.
+    /// 轮转目标已存在时跳过本次轮转，并按时间策略推进或进入退避.
+    ///
+    /// 参数：`target` 是冲突归档路径；`now` 是本次轮转使用的 UNIX 秒.
+    /// 返回：重新打开活动文件成功时为 `Ok(())`.
+    /// 错误：重新打开活动文件失败.
+    /// 原因：预检与 no-replace 发布都可能观察到目标存在，必须共享同一收敛策略.
+    fn skip_existing_rotation_target(
+        &mut self,
+        target: &std::path::Path,
+        now: f64,
+    ) -> std::io::Result<()> {
+        if self.rotation.as_ref().is_some_and(Rotation::time_named) {
+            if let Some(rotation) = self.rotation.as_mut() {
+                rotation.advance(now);
+            }
+            self.rotation_retry_at = None;
+            self.warn(format!(
+                "time archive already exists (another writer completed this rotation); advancing the schedule: {}",
+                target.display()
+            ));
+        } else {
+            self.backoff_rotation();
+            self.warn(format!(
+                "rotation target already exists; skipping rotation and continuing with the current file: {}",
+                target.display()
+            ));
+        }
+        self.open()
+    }
+
     fn rollover(&mut self) -> std::io::Result<()> {
         if self.rotation.is_none() {
             return Ok(());
@@ -1080,6 +1348,15 @@ impl FileSinkInner {
             Some(lock) => Some(CoordinationGuard::acquire(lock)?),
             None => None,
         };
+        if let Some(rotation) = self.rotation.clone() {
+            if rotation.shifts_archives() {
+                // keep 调小或目录中已有超范围归档时，先清理阻塞移位目标的旧文件；
+                // 否则有限的 keep 窗口会撞上已存在的 `.keep+1` 并永久退避.
+                let archives = rotation.archives(&self.path);
+                let stale = rotation.stale(&self.path, &archives);
+                self.cleanup_stale_archives(stale);
+            }
+        }
         let steps = match self.rotation.as_ref() {
             Some(rotation) => rotation.archive_steps(&self.path),
             None => return Ok(()),
@@ -1205,48 +1482,37 @@ impl FileSinkInner {
             return Err(error);
         }
 
-        // 绝不覆盖已有归档：Unix 的 rename 会原子替换目标，时间戳撞名（时钟回拨/重启/
-        // 多进程）会静默删掉旧归档；
-        // Windows 则 rename 失败.
-        // 两种都改成“跳过本次轮转”.
+        // 预检只用于快速收敛；真正发布必须使用 no-replace 原语，堵住
+        // check-then-rename 竞态，也避免 Windows std::rename 静默替换目标.
         for (source, target) in steps.iter() {
             if !source.exists() {
                 continue;
             }
             if target.exists() {
-                // 与预检分支相同：时间命名的目标存在表示对方已完成本次轮转；
-                // 推进时间表并重新打开当前文件，而不是每秒重试.
-                if self.rotation.as_ref().is_some_and(Rotation::time_named) {
-                    if let Some(rotation) = self.rotation.as_mut() {
-                        rotation.advance(now_secs());
-                    }
-                    self.rotation_retry_at = None;
+                self.skip_existing_rotation_target(target, now_secs())?;
+                return Ok(());
+            }
+            match crate::compress::rename_noreplace(source, target) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.skip_existing_rotation_target(target, now_secs())?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.backoff_rotation();
                     self.warn(format!(
-                        "time archive already exists (another writer completed this rotation); advancing the schedule: {}",
+                        "rotation rename failed; skipping rotation and continuing with the current file: {} -> {} - {error}",
+                        source.display(),
                         target.display()
                     ));
                     self.open()?;
                     return Ok(());
                 }
-                self.backoff_rotation();
-                self.warn(format!(
-                    "rotation target already exists; skipping rotation and continuing with the current file: {}",
-                    target.display()
-                ));
-                self.open()?;
-                return Ok(());
-            }
-            if let Err(error) = fs::rename(source, target) {
-                self.backoff_rotation();
-                self.warn(format!(
-                    "rotation rename failed; skipping rotation and continuing with the current file: {} -> {} - {error}",
-                    source.display(),
-                    target.display()
-                ));
-                self.open()?;
-                return Ok(());
             }
         }
+        // 移位完成后不再需要源归档锁；保留它们会让同一进程清理新命名时误判为忙碌，
+        // 导致 keep 永久失效.
+        drop(archive_locks);
 
         let new_archive = steps.last().map(|(_, target)| target.clone());
         if let (Some(_), Some(archive)) = (self.compression, new_archive) {
@@ -1260,54 +1526,10 @@ impl FileSinkInner {
             let stale = rotation.stale(&self.path, &archives);
             rotation.advance(now_secs());
             self.rollover_count = self.rollover_count.saturating_add(1);
-            for path in stale {
-                // 正在压缩的归档不能删：Linux 上压缩线程还能读到已打开的文件，但最后
-                // remove/rename 会失败并留下孤儿归档；
-                // Windows 上删除打开中的文件会直接失败.
-                // 本轮先保留，下一次轮转再按 keep 清理.
-                if self
-                    .compression_sources
-                    .iter()
-                    .any(|source| source == &path)
-                {
-                    continue;
-                }
-                // 与压缩/移位使用同一协议：拿不到归档锁说明另一个进程正在压缩
-                // 或准备移位这个归档，本轮保留，下一轮再清理.
-                // 持有锁直到删除完成，避免“探测成功后对方立刻接手”的窗口.
-                let lock = match SharedFileLock::open_existing(&path) {
-                    Ok(lock) => lock,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => {
-                        self.warn(format!(
-                            "cannot lock an old archive for cleanup (skipped): {} - {error}",
-                            path.display()
-                        ));
-                        continue;
-                    }
-                };
-                match lock.try_acquire() {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(error) => {
-                        self.warn(format!(
-                            "cannot lock an old archive for cleanup (skipped): {} - {error}",
-                            path.display()
-                        ));
-                        continue;
-                    }
-                }
-                let removed = fs::remove_file(&path);
-                drop(lock);
-                if let Err(error) = removed {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        self.warn(format!(
-                            "failed to remove archive (skipped): {} - {error}",
-                            path.display()
-                        ));
-                    }
-                }
-            }
+            self.health
+                .rollover_count
+                .store(self.rollover_count, Ordering::Relaxed);
+            self.cleanup_stale_archives(stale);
         }
         self.rotation_retry_at = None;
         if let Err(error) = self.open() {
@@ -1317,17 +1539,106 @@ impl FileSinkInner {
         Ok(())
     }
 
+    /// 删除超出保留窗口的归档；活跃压缩或锁竞争时保留到下一轮.
+    ///
+    /// 参数：`stale` 是本轮命名空间扫描得到的过期归档.
+    /// 返回：无；单个删除失败只告警，不阻断轮转.
+    fn cleanup_stale_archives(&mut self, stale: Vec<PathBuf>) {
+        for path in stale {
+            // 正在压缩的归档不能删：Linux 上压缩线程还能读到已打开的文件，但最后
+            // remove/rename 会失败并留下孤儿归档；Windows 上删除打开中的文件会失败.
+            if self
+                .compression_sources
+                .iter()
+                .any(|source| source == &path)
+            {
+                continue;
+            }
+            // 与压缩/移位使用同一协议：拿不到归档锁说明另一个进程正在压缩
+            // 或准备移位这个归档，本轮保留，下一轮再清理.
+            let lock = match SharedFileLock::open_existing(&path) {
+                Ok(lock) => lock,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    self.warn(format!(
+                        "cannot lock an old archive for cleanup (skipped): {} - {error}",
+                        path.display()
+                    ));
+                    continue;
+                }
+            };
+            match lock.try_acquire() {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    self.warn(format!(
+                        "cannot lock an old archive for cleanup (skipped): {} - {error}",
+                        path.display()
+                    ));
+                    continue;
+                }
+            }
+            let removed = fs::remove_file(&path);
+            drop(lock);
+            if let Err(error) = removed {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    self.warn(format!(
+                        "failed to remove archive (skipped): {} - {error}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+
     /// 轮转失败后进入退避窗口：期间继续写当前文件，不做任何 rename.
     fn backoff_rotation(&mut self) {
         self.rollover_errors = self.rollover_errors.saturating_add(1);
+        self.health
+            .rollover_errors
+            .store(self.rollover_errors, Ordering::Relaxed);
         self.rotation_retry_at = Some(Instant::now() + ROTATION_RETRY_INTERVAL);
+    }
+
+    /// 临时文件是否仍被压缩任务租约锁定.
+    ///
+    /// 参数：`path` 是候选临时文件.
+    /// 返回：无法证明空闲时为 `true`，清理必须跳过.
+    /// 原因：年龄只能证明文件旧，不能证明压缩线程已退出；租约try-lock 才是活跃判据.
+    fn temp_is_leased(path: &Path) -> bool {
+        #[cfg(any(
+            feature = "compression-gzip",
+            feature = "compression-zstd",
+            feature = "compression-lz4"
+        ))]
+        {
+            let Ok(lock) = SharedFileLock::open_existing(path) else {
+                return true;
+            };
+            match lock.try_acquire() {
+                Ok(true) => {
+                    lock.release();
+                    false
+                }
+                Ok(false) => true,
+                Err(_) => true,
+            }
+        }
+        #[cfg(not(any(
+            feature = "compression-gzip",
+            feature = "compression-zstd",
+            feature = "compression-lz4"
+        )))]
+        {
+            let _ = path;
+            false
+        }
     }
 
     /// 清理进程被 kill 后残留的压缩临时文件与待删归档.
     ///
-    /// 只删除超过 1 小时的 `.tmp` / `.purging`，避免误删另一个仍在写临时文件的
-    /// 压缩线程；目录扫描
-    /// 本身按 `TEMP_CLEANUP_INTERVAL` 节流.
+    /// 只删除超过 1 小时且没有活跃租约的 `.tmp` / `.purging`，避免误删仍在写的
+    /// 压缩线程；目录扫描本身按 `TEMP_CLEANUP_INTERVAL` 节流.
     fn cleanup_temps(&mut self) {
         if self
             .last_temp_cleanup
@@ -1335,14 +1646,17 @@ impl FileSinkInner {
         {
             return;
         }
-        let Some(directory) = self.path.parent() else {
-            return;
-        };
+        let directory = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
         let Some(base) = self.path.file_name().and_then(|name| name.to_str()) else {
             return;
         };
         self.last_temp_cleanup = Some(Instant::now());
         let prefix = format!("{base}.");
+        let purge_prefix = format!(".{base}.");
         let now = SystemTime::now();
         let Ok(entries) = fs::read_dir(directory) else {
             return;
@@ -1352,9 +1666,15 @@ impl FileSinkInner {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            let is_temp = name.starts_with(&prefix) && name.ends_with(".tmp");
-            // 压缩完成后改名待删的源归档；进程在“改名—删除”之间被杀会留下它.
-            let is_purge = name.starts_with('.') && name.ends_with(".purging");
+            let is_temp = cfg!(any(
+                feature = "compression-gzip",
+                feature = "compression-zstd",
+                feature = "compression-lz4"
+            )) && name.starts_with(&prefix)
+                && name.ends_with(".tmp");
+            // 压缩完成后改名待删的源归档；只清理本活动文件命名空间下的残留，
+            // 不能删除同目录另一个 logger 的 `.purging` 文件.
+            let is_purge = name.starts_with(&purge_prefix) && name.ends_with(".purging");
             if !(is_temp || is_purge) || !path.is_file() {
                 continue;
             }
@@ -1364,7 +1684,7 @@ impl FileSinkInner {
                 .and_then(|modified| now.duration_since(modified).ok())
                 .map(|age| age.as_secs() >= 3600)
                 .unwrap_or(false);
-            if stale {
+            if stale && !(is_temp && Self::temp_is_leased(&path)) {
                 if let Err(error) = fs::remove_file(&path) {
                     self.warn(format!(
                         "failed to remove compression temp file (skipped): {} - {error}",
@@ -1394,7 +1714,7 @@ impl FileSinkInner {
     /// 返回活动文件已写字节数；
     /// 打开前为 0，打开后按实际文件大小初始化.
     pub fn current_size(&self) -> u64 {
-        self.size
+        self.size.saturating_add(self.scratch.len() as u64)
     }
 
     /// 返回当前实际使用的写入后端标签.
@@ -1416,6 +1736,9 @@ impl FileSinkInner {
     /// 这样父进程未落盘的缓冲不会被重复写入.Windows 无 fork，不提供该实现.
     #[cfg(unix)]
     pub fn discard_after_fork(&mut self) {
+        // 父进程尚未落盘的字节只属于父进程；子进程若保留，会在重新打开后
+        // 把同一批数据再写一遍.
+        self.scratch.clear();
         // fork 子进程里压缩线程不存在；
         // 直接丢弃 JoinHandle，不能 join 一个永远不会结束的线程.
         self.compression_jobs.clear();
@@ -1622,6 +1945,20 @@ enum WriterBackend {
     Iocp(Box<crate::iocp::IocpWriter>),
 }
 
+/// 把异步批次完成字节数限制在本次实际提交范围内.
+///
+/// 参数：`submitted` 是本次 `write_prefix` 提交的字节数；`persisted` 是排空后确认的字节数.
+/// 返回：可安全从当前缓冲移除的字节数.
+/// 原因：旧批次恢复失败后立即重试可能成功，但完成计数属于旧批次；
+/// 本次未提交任何字节时不能拿旧计数删除新缓冲.
+fn completed_after_write(submitted: usize, persisted: usize) -> usize {
+    if submitted == 0 {
+        0
+    } else {
+        persisted.min(submitted)
+    }
+}
+
 impl WriterBackend {
     /// io_uring 的 ring 与 fd 由 fork 子进程共同继承；子进程 drop 会消费父进程 CQE，
     /// 因此 fork 后必须直接泄漏这个后端，不能走普通 Drop.
@@ -1649,27 +1986,24 @@ impl WriterBackend {
 
     /// 把后端缓存的 offset/size 与磁盘长度对齐.
     ///
-    /// 参数：`len` 是路径当前长度；`recorded` 是 sink 记账长度.
+    /// 参数：`len` 是路径当前长度；`recorded` 是 sink 记账长度；
+    /// `pending` 是尚未交给后端的可重放字节数.
     /// 原因：Buffered 后端用 `O_APPEND`，内核负责定位，但仍要更新轮转记账；
     /// 原生后端按显式 offset 写入，必须把 offset 拉到真实 EOF.
-    fn sync_size(&mut self, len: u64, recorded: &mut u64) -> io::Result<()> {
+    fn sync_size(&mut self, len: u64, recorded: &mut u64, pending: u64) -> io::Result<()> {
         match self {
             Self::Buffered(_) => {
-                // 用户态缓冲可能尚未落盘：磁盘长度小于记账长度时不能直接回退记账，
-                // 否则轮转阈值会低估；磁盘更长（其他进程追加）时必须跟上.
-                if len > *recorded {
-                    *recorded = len;
-                }
+                *recorded = len.saturating_add(pending);
                 Ok(())
             }
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::Uring(writer) => {
-                *recorded = len;
+                *recorded = len.saturating_add(pending);
                 writer.set_offset(len)
             }
             #[cfg(windows)]
             Self::Iocp(writer) => {
-                *recorded = len;
+                *recorded = len.saturating_add(pending);
                 writer.set_offset(len)
             }
         }
@@ -1686,13 +2020,58 @@ impl WriterBackend {
         }
     }
 
-    fn write_all(&mut self, buffer: &[u8]) -> io::Result<()> {
+    /// 写入缓冲区，返回后端已确认写出或提交的字节数和首个错误.
+    fn write_prefix(&mut self, buffer: &[u8]) -> (usize, Option<io::Error>) {
         match self {
-            Self::Buffered(writer) => writer.write_all(buffer),
+            // 直接写 File，确保用户态待写数据只存在于可重放的 scratch 中.
+            Self::Buffered(writer) => {
+                let mut written = 0usize;
+                while written < buffer.len() {
+                    match writer.get_mut().write(&buffer[written..]) {
+                        Ok(0) => {
+                            return (
+                                written,
+                                Some(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "log file write returned zero",
+                                )),
+                            );
+                        }
+                        Ok(count) => written += count,
+                        Err(error) => return (written, Some(error)),
+                    }
+                }
+                (written, None)
+            }
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
-            Self::Uring(writer) => writer.write_all(buffer),
+            Self::Uring(writer) => writer.write_prefix(buffer),
             #[cfg(windows)]
-            Self::Iocp(writer) => writer.write_all(buffer),
+            Self::Iocp(writer) => writer.write_prefix(buffer),
+        }
+    }
+
+    /// 写入轮转临时缓冲，并返回实际完成的字节数.
+    /// 异步后端必须在该边界排空，才能把短写字节数反馈给缓冲账本.
+    fn write_buffer_prefix(&mut self, buffer: &[u8]) -> (usize, Option<io::Error>) {
+        if !self.needs_drain() {
+            return self.write_prefix(buffer);
+        }
+        let (submitted, write_error) = self.write_prefix(buffer);
+        let (persisted, flush_error) = self.flush_prefix();
+        (
+            completed_after_write(submitted, persisted),
+            write_error.or(flush_error),
+        )
+    }
+
+    /// 排空异步后端并返回当前批次实际完成的字节数.
+    fn flush_prefix(&mut self) -> (usize, Option<io::Error>) {
+        match self {
+            Self::Buffered(_) => (0, None),
+            #[cfg(all(target_os = "linux", feature = "io-uring"))]
+            Self::Uring(writer) => writer.flush_prefix(),
+            #[cfg(windows)]
+            Self::Iocp(writer) => writer.flush_prefix(),
         }
     }
 
@@ -2006,6 +2385,7 @@ impl Default for FileSinkOptions {
 #[derive(Clone)]
 pub struct FileSink {
     inner: Arc<Mutex<FileSinkInner>>,
+    health: Arc<FileSinkHealthState>,
 }
 
 impl FileSink {
@@ -2036,12 +2416,14 @@ impl FileSink {
         inner
             .set_io_backend(options.io_backend)
             .map_err(|error| format!("invalid io_backend: {error}"))?;
+        let health = Arc::clone(&inner.health);
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
+            health,
         })
     }
 
-    /// 返回构造时的活动日志路径.
+    /// 返回构造时固定的绝对活动日志路径.
     pub fn path(&self) -> PathBuf {
         lock(&self.inner).path.clone()
     }
@@ -2103,25 +2485,39 @@ impl FileSink {
         lock(&self.inner).close()
     }
 
-    /// 返回活动文件当前字节数.
+    /// 返回活动文件当前字节数，不获取 writer 锁.
     pub fn current_size(&self) -> u64 {
-        lock(&self.inner).current_size()
+        self.health.size.load(Ordering::Relaxed)
     }
 
-    /// 返回实际使用的写入后端标签.
+    /// 返回实际使用的写入后端标签，不获取 writer 锁.
     pub fn io_backend_label(&self) -> &'static str {
-        lock(&self.inner).io_backend_label()
+        let labels = ["unopened", "buffered", "io_uring", "iocp"];
+        let index = self.health.io_backend.load(Ordering::Acquire) as usize;
+        labels[index.min(labels.len() - 1)]
     }
 
     /// 返回成功轮转次数，供健康检查.
     pub fn rollover_count(&self) -> u64 {
-        lock(&self.inner).rollover_count
+        self.health.rollover_count.load(Ordering::Relaxed)
     }
 
     /// 轮转失败次数（改名/刷新失败）；
     /// 失败期间日志继续写入当前文件.
     pub fn rollover_errors(&self) -> u64 {
-        lock(&self.inner).rollover_errors
+        self.health.rollover_errors.load(Ordering::Relaxed)
+    }
+
+    /// 返回一次无锁健康快照.
+    pub fn health_snapshot(&self) -> FileSinkHealth {
+        let labels = ["unopened", "buffered", "io_uring", "iocp"];
+        let index = self.health.io_backend.load(Ordering::Acquire) as usize;
+        FileSinkHealth {
+            io_backend: labels[index.min(labels.len() - 1)],
+            rollover_count: self.health.rollover_count.load(Ordering::Relaxed),
+            rollover_errors: self.health.rollover_errors.load(Ordering::Relaxed),
+            size: self.health.size.load(Ordering::Relaxed),
+        }
     }
 
     /// fork 子进程专用：把继承的文件描述符重定向到 /dev/null，不 flush 父进程缓冲，
@@ -2222,9 +2618,88 @@ impl Sink for FileSink {
     }
 }
 
-#[cfg(test)]
+// Miri 隔离模式不提供宿主文件系统，文件 sink 用例留在普通测试中.
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+    use crate::rotation::SizeRotation;
+
+    #[test]
+    fn rotation_write_error_does_not_abandon_iterator_tail() {
+        let dir = std::env::temp_dir().join(format!(
+            "tracing-write-tail-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).expect("test operation failed");
+        let path = dir.join("app.log");
+        let sink = FileSink::new(
+            &path,
+            FileSinkOptions {
+                rotation: Some(Rotation::Size(SizeRotation {
+                    max_bytes: 10 * 1024 * 1024,
+                    keep: 2,
+                })),
+                flush_each: true,
+                line_break: Some("\n".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("test operation failed");
+        lock(&sink.inner).fail_next_write_buffer = true;
+        let texts: Vec<String> = (0..4)
+            .map(|index| format!("record-{index}-{}", "x".repeat(100 * 1024)))
+            .collect();
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+
+        // 第一次缓冲写失败后，旧实现立即返回并丢掉迭代器尾部；
+        // 新实现保留错误但继续尝试剩余记录.
+        assert!(sink.write_many(&refs).is_err());
+        sink.flush().expect("test operation failed");
+        let written = fs::read_to_string(&path).expect("test operation failed");
+        assert_eq!(written.lines().count(), 4, "iterator tail was abandoned");
+        for index in 0..4 {
+            assert!(written.contains(&format!("record-{index}-")));
+        }
+        sink.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_retry_does_not_apply_old_completion_to_new_buffer() {
+        assert_eq!(completed_after_write(0, 8), 0);
+        assert_eq!(completed_after_write(5, 8), 5);
+        assert_eq!(completed_after_write(8, 3), 3);
+    }
+
+    #[test]
+    fn temp_cleanup_only_removes_own_purge_files() {
+        let dir = std::env::temp_dir().join(format!("tracing-purge-clean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("test operation failed");
+        let sink = FileSink::new(dir.join("app.log"), FileSinkOptions::default())
+            .expect("test operation failed");
+        let own = dir.join(".app.log.1.123.0.purging");
+        let other = dir.join(".other.log.1.123.0.purging");
+        fs::write(&own, b"own").expect("test operation failed");
+        fs::write(&other, b"other").expect("test operation failed");
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        for path in [&own, &other] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .expect("test operation failed")
+                .set_modified(old)
+                .expect("test operation failed");
+        }
+        lock(&sink.inner).cleanup_temps();
+        assert!(!own.exists());
+        assert!(other.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// 锁文件名必须由**配置的**叶文件名推导，而不是解析后文件的当前名字.
     ///
@@ -2237,21 +2712,30 @@ mod tests {
     fn lock_sidecar_names_keep_the_configured_leaf_name() {
         let dir = std::env::temp_dir().join(format!("tracing-lock-name-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir).expect("test operation failed");
         let path = dir.join("app.log");
-        fs::write(&path, b"line\n").unwrap();
+        fs::write(&path, b"line\n").expect("test operation failed");
 
-        let before = coordination_path(&path).unwrap();
-        assert_eq!(before.file_name().unwrap(), ".app.log.wlock");
+        let before = coordination_path(&path).expect("test operation failed");
         assert_eq!(
-            archive_namespace_path(&path).unwrap().file_name().unwrap(),
+            before.file_name().expect("test operation failed"),
+            ".app.log.wlock"
+        );
+        assert_eq!(
+            archive_namespace_path(&path)
+                .expect("test operation failed")
+                .file_name()
+                .expect("test operation failed"),
             ".app.log.alock"
         );
 
         // 叶文件被“轮转”改名后，锁名仍然是配置里的 `app.log`.
-        fs::rename(&path, dir.join("app.log.1")).unwrap();
-        let after = coordination_path(&path).unwrap();
-        assert_eq!(after.file_name().unwrap(), ".app.log.wlock");
+        fs::rename(&path, dir.join("app.log.1")).expect("test operation failed");
+        let after = coordination_path(&path).expect("test operation failed");
+        assert_eq!(
+            after.file_name().expect("test operation failed"),
+            ".app.log.wlock"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

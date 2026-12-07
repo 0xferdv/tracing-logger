@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -255,3 +256,124 @@ def test_prune_validates_arguments(tmp_path):
         tl.prune_idle_loggers(min_age_seconds=-1)
     with pytest.raises(ValueError):
         tl.prune_idle_loggers(limit=-1)
+
+
+def test_prune_base_exception_restores_registry_entry(tmp_path, monkeypatch):
+    """回收等待被 KeyboardInterrupt 打断时，已摘除的条目必须放回注册表."""
+    _arm(tmp_path)
+    path = tmp_path / "interrupted-prune.log"
+    config = _config(
+        tmp_path,
+        "interrupted-prune",
+        sinks=(tl.FileSink(path),),
+        fmt="%(message)s",
+    )
+    tl.get_logger("interrupted-prune", config=config)
+    entry = registry_module._REGISTRY["interrupted-prune"]
+
+    with monkeypatch.context() as patch:
+        def interrupt_stop(*_args, **_kwargs):
+            raise KeyboardInterrupt
+
+        patch.setattr(registry_module, "_stop_runtimes", interrupt_stop)
+        with pytest.raises(KeyboardInterrupt):
+            tl.prune_idle_loggers(idle_seconds=0, min_age_seconds=0, limit=1)
+
+    assert registry_module._REGISTRY.get("interrupted-prune") is entry
+    assert tl.prune_idle_loggers(idle_seconds=0, min_age_seconds=0, limit=1) == (
+        "interrupted-prune",
+    )
+
+
+def test_fork_config_snapshot_preserves_instance_lock(tmp_path):
+    """fork 配置快照不能静默关闭父进程明确要求的单实例锁."""
+    _arm(tmp_path)
+    path = tmp_path / "fork-locked.log"
+    config = _config(
+        tmp_path,
+        "fork-locked",
+        instance_lock=True,
+        sinks=(tl.FileSink(path),),
+    )
+    tl.get_logger("fork-locked", config=config)
+
+    snapshot = registry_module._fork_configs_snapshot()
+
+    assert snapshot["fork-locked"].instance_lock is True
+
+
+def test_fork_config_snapshot_includes_pruned_config(tmp_path):
+    """已 prune logger 的输出目标也必须随 fork 快照继承."""
+    _arm(tmp_path)
+    path = tmp_path / "fork-pruned.log"
+    config = _config(
+        tmp_path,
+        "fork-pruned",
+        sinks=(tl.FileSink(path),),
+        fmt="%(message)s",
+    )
+    tl.get_logger("fork-pruned", config=config)
+    assert tl.prune_idle_loggers(idle_seconds=0, min_age_seconds=0, limit=1) == (
+        "fork-pruned",
+    )
+
+    snapshot = registry_module._fork_configs_snapshot()
+
+    assert snapshot["fork-pruned"] == config
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
+def test_fork_child_keeps_instance_lock_enabled(tmp_path):
+    """子进程重建同名 logger 必须重新抢锁，不能绕过父进程的跨进程互斥."""
+    _arm(tmp_path)
+    path = tmp_path / "fork-child-locked.log"
+    config = _config(
+        tmp_path,
+        "fork-child-locked",
+        instance_lock=True,
+        sinks=(tl.FileSink(path),),
+    )
+    tl.get_logger("fork-child-locked", config=config)
+
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - 子进程分支
+        try:
+            tl.get_logger("fork-child-locked")
+        except tl.InstanceLockedError:
+            os._exit(0)
+        except BaseException:
+            os._exit(2)
+        os._exit(1)
+
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
+def test_fork_child_reuses_pruned_config(tmp_path):
+    """子进程重建已 prune 的同名 logger 时仍写入原文件."""
+    _arm(tmp_path)
+    path = tmp_path / "fork-child-pruned.log"
+    config = _config(
+        tmp_path,
+        "fork-child-pruned",
+        sinks=(tl.FileSink(path, flush_each=True),),
+        fmt="%(message)s",
+    )
+    tl.get_logger("fork-child-pruned", config=config)
+    assert tl.prune_idle_loggers(idle_seconds=0, min_age_seconds=0, limit=1) == (
+        "fork-child-pruned",
+    )
+
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - 子进程分支
+        try:
+            child = tl.get_logger("fork-child-pruned")
+            child.info("from-child")
+            os._exit(0 if child.flush(timeout=10) else 1)
+        except BaseException:
+            os._exit(2)
+
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    assert path.read_text(encoding="utf-8").splitlines() == ["from-child"]

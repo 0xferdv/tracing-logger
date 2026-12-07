@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::{PyList, PyString};
 
 use crate::compress::Compression;
 use crate::file_lock::SharedFileLock;
@@ -41,6 +42,17 @@ fn is_utf8_label(label: &str) -> bool {
 /// `FileSink` 回退.
 pub fn is_encoding_supported(label: &str) -> bool {
     is_utf8_label(label)
+}
+
+/// 判断编码错误处理器是否保证产生有效 UTF-8.
+///
+/// `surrogateescape`/`surrogatepass` 与用户自定义处理器可能写出非 UTF-8 字节；
+/// 原生 sink 的 `String` 接口无法保留这些字节，必须走 Python 文本流回退.
+fn is_encoding_errors_supported(label: &str) -> bool {
+    matches!(
+        label,
+        "strict" | "ignore" | "replace" | "backslashreplace" | "namereplace" | "xmlcharrefreplace"
+    )
 }
 
 pub use crate::sink::FileSinkInner;
@@ -81,6 +93,7 @@ pub struct FileSinkCore {
     inner: Arc<Mutex<FileSinkInner>>,
     path: PathBuf,
     encoding: String,
+    encoding_errors: String,
     min_level: Option<i32>,
     max_level: Option<i32>,
 }
@@ -121,6 +134,7 @@ impl FileSinkCore {
         keep=3,
         max_bytes=None,
         encoding="utf-8",
+        encoding_errors="backslashreplace",
         min_level=None,
         max_level=None,
         flush_each=true,
@@ -131,6 +145,7 @@ impl FileSinkCore {
         sync_each_batch=false
     ))]
     fn new(
+        py: Python<'_>,
         path: String,
         when: Option<String>,
         interval: i64,
@@ -139,6 +154,7 @@ impl FileSinkCore {
         keep: usize,
         max_bytes: Option<u64>,
         encoding: &str,
+        encoding_errors: &str,
         min_level: Option<i32>,
         max_level: Option<i32>,
         flush_each: bool,
@@ -155,6 +171,13 @@ impl FileSinkCore {
         if !is_encoding_supported(encoding) {
             return Err(PyValueError::new_err(format!(
                 "native FileSinkCore supports UTF-8 only; use FileSink (Python fallback) for {encoding:?}"
+            )));
+        }
+        py.import("codecs")?
+            .call_method1("lookup_error", (encoding_errors,))?;
+        if !is_encoding_errors_supported(encoding_errors) {
+            return Err(PyValueError::new_err(format!(
+                "native FileSinkCore requires a UTF-8-safe encoding error handler; use FileSink (Python fallback) for {encoding_errors:?}"
             )));
         }
         let compression = match compression {
@@ -183,6 +206,7 @@ impl FileSinkCore {
             inner: Arc::new(Mutex::new(inner)),
             path: PathBuf::from(path),
             encoding: encoding.to_string(),
+            encoding_errors: encoding_errors.to_string(),
             min_level,
             max_level,
         })
@@ -213,8 +237,8 @@ impl FileSinkCore {
     /// 错误：文件写入/轮转失败时抛 `OSError`.
     /// 释放 GIL 后再取 sink 锁：writer 线程可能正在做一次大写入或轮转，
     /// 持 GIL 等文件 I/O 会冻结解释器里的所有 Python 线程.
-    fn write(&self, py: Python<'_>, text: &str) -> PyResult<()> {
-        let text = text.to_string();
+    fn write(&self, py: Python<'_>, text: &Bound<'_, PyString>) -> PyResult<()> {
+        let text = crate::format::string_to_rust_with_errors(text, &self.encoding_errors)?;
         py.detach(|| lock(&self.inner).write(&text))
             .map_err(|error| PyOSError::new_err(error.to_string()))
     }
@@ -224,9 +248,17 @@ impl FileSinkCore {
     ///
     /// 参数：`py` 是解释器句柄；
     /// `texts` 是最终文本列表.
-    /// 错误：任一写入/轮转失败时抛 `OSError`.
-    fn write_many(&self, py: Python<'_>, texts: Vec<String>) -> PyResult<()> {
-        py.detach(|| lock(&self.inner).write_strings(&texts))
+    /// 错误：任一写入/轮转失败或文本无法按 `encoding_errors` 编码时抛异常.
+    fn write_many(&self, py: Python<'_>, texts: &Bound<'_, PyList>) -> PyResult<()> {
+        let mut converted = Vec::with_capacity(texts.len());
+        for item in texts.iter() {
+            let text = item.cast::<PyString>()?;
+            converted.push(crate::format::string_to_rust_with_errors(
+                text,
+                &self.encoding_errors,
+            )?);
+        }
+        py.detach(|| lock(&self.inner).write_strings(&converted))
             .map_err(|error| PyOSError::new_err(error.to_string()))
     }
 
@@ -303,6 +335,12 @@ impl FileSinkCore {
     #[getter]
     fn encoding(&self) -> String {
         self.encoding.clone()
+    }
+
+    /// 构造时使用的编码错误处理器.
+    #[getter]
+    fn encoding_errors(&self) -> String {
+        self.encoding_errors.clone()
     }
 
     /// 当前实际使用的写入后端（`buffered`/`io_uring`/`iocp`/`unopened`）.
@@ -463,4 +501,13 @@ impl NullSink {
 #[pyfunction]
 pub fn encoding_supported(label: &str) -> bool {
     is_encoding_supported(label)
+}
+
+/// Python 可见的编码错误处理器能力查询.
+///
+/// 参数：`label` 是 Python codecs 错误处理器名.
+/// 返回值：该处理器是否保证产生有效 UTF-8；自定义与 surrogate 处理器返回 `false`.
+#[pyfunction]
+pub fn encoding_errors_supported(label: &str) -> bool {
+    is_encoding_errors_supported(label)
 }

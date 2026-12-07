@@ -2,8 +2,6 @@
 name = "tracing-logger"
 version = "0.1.2"
 edition = "2021"
-# PyO3 0.30 要求 Rust 1.85；纯 Rust 构建也统一以该版本为下限，避免 CI 与实际 wheel
-# 构建使用不同语言特性.
 rust-version = "1.85"
 description = "Pure Rust core, PyO3 bindings and tracing layer for tracing_logger"
 license = "MIT"
@@ -26,9 +24,9 @@ io-uring = ["dep:io-uring"]
 
 [dependencies]
 arc-swap = "1.9.5"
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 crossbeam-channel = "0.5.17"
 flate2 = { version = "1.1.11", optional = true }
+jiff = { version = "1.1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 lz4_flex = { version = "0.14.2", optional = true }
 rayon = { version = "1.12", optional = true }
 smallvec = "1.16.2"
@@ -62,6 +60,9 @@ loom = "0.7.2"
 lz4_flex = "0.14.2"
 proptest = "1.6"
 zstd = { version = "0.14.5", features = ["zstdmt"] }
+
+[lints.clippy]
+unwrap_used = "deny"
 
 [[bench]]
 name = "emit"

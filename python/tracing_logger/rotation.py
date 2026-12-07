@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import datetime
+import math
 import re
 import time
 from abc import ABC, abstractmethod
@@ -45,7 +46,7 @@ _ARCHIVE_RE_BY_WHEN: Final[dict[str, re.Pattern[str]]] = {
 _WEEK_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
 
 # 大小轮转归档名的后缀, 如 `.7`.
-_SIZE_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(r"^\.(\d+)$", re.ASCII)
+_SIZE_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(r"^\.([1-9]\d*)$", re.ASCII)
 
 # 归档可选的压缩后缀; 轮转扫描/编号必须忽略它, 否则压缩后的归档认不出来.
 _COMPRESSION_SUFFIXES: Final[tuple[str, ...]] = (".gz", ".zst", ".lz4")
@@ -62,7 +63,7 @@ def _strip_compression(name: str) -> str:
 # 历史版本留下的归档名, 如 `.1.1` / `.7.1`: 每次轮转都往文件名后面再追加一个 `.1`.
 # 新编号规则认不出它们, 不处理就会永远留在目录里; 也不能并进 `archives()` 参与上移,
 # 否则会与新的 `<file>.<n>` 撞名.
-_LEGACY_SIZE_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(r"^\.\d+\.1$", re.ASCII)
+_LEGACY_SIZE_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(r"^\.[1-9]\d*\.1$", re.ASCII)
 
 
 class Rotation(ABC):
@@ -385,10 +386,14 @@ class TimeRotation(Rotation):
             )
         if not isinstance(utc, bool):
             raise ValueError(f"utc must be a bool, got {type(utc).__name__}")
-        if started_at is not None and (isinstance(started_at, bool) or not isinstance(started_at, (int, float))):
+        if started_at is not None and (
+            isinstance(started_at, bool) or not isinstance(started_at, (int, float))
+        ):
             raise ValueError(
                 f"started_at must be a number, got {type(started_at).__name__}"
             )
+        if started_at is not None and not math.isfinite(started_at):
+            raise ValueError("started_at must be finite")
         if when not in _UNIT_SECONDS and when not in BOUNDARY_WHEN:
             raise ValueError(f"unsupported rotation granularity: {when!r}")
         if when in BOUNDARY_WHEN and interval != 1:
@@ -404,7 +409,7 @@ class TimeRotation(Rotation):
         self.at_time = at_time
         self.utc = utc
         self.keep = keep
-        self._anchored = False
+        self._anchored = started_at is not None
         # 显式 started_at 表示调用方要求固定边界（测试/迁移场景）;
         # 原生 sink 不接受初始 rollover_at, 这类实例必须走 Python 实现,
         # 否则 encoding/color 会悄悄改变边界计算.
@@ -541,18 +546,11 @@ class TimeRotation(Rotation):
         if now < self.rollover_at:
             return
         next_at = self.compute_rollover(now)
-        while next_at <= now:
-            next_at += self._step
-        if self.utc or self._weekday is None:
-            self.rollover_at = next_at
-            return
-        # 本地时间跨越夏令时: 下次触发要跟着 ±1 小时, 否则会早/晚一小时切.
-        dst_now = time.localtime(now)[-1]
-        dst_at = time.localtime(next_at)[-1]
-        if dst_now != dst_at:
-            self.rollover_at = next_at + (3600 if dst_now else -3600)
-        else:
-            self.rollover_at = next_at
+        if next_at <= now:
+            # 极端时钟回拨时仍保证严格未来；不能再按固定 step 累加，否则 DST
+            # 切换日会再次偏离本地墙钟边界.
+            next_at = self.compute_rollover(now + 1.0)
+        self.rollover_at = next_at
 
     def compute_rollover(self, current: float) -> float:
         """算出"当前时间之后的下一个边界".
@@ -568,33 +566,55 @@ class TimeRotation(Rotation):
             时刻, 并处理"今天已经过了那个时刻"的情况 —— 这段逻辑与 stdlib 的
             `TimedRotatingFileHandler.computeRollover` 同源.
         """
-        result = current + self._step
+        return self._compute_rollover(current, None)
+
+    def _compute_rollover(
+        self, current: float, tzinfo: datetime.tzinfo | None
+    ) -> float:
+        """按本地墙钟计算边界；`tzinfo` 仅供确定性时区测试注入.
+
+        参数：`current` 是起始时间戳；`tzinfo` 为 `None` 时使用进程本地时区.
+        返回：严格晚于 `current` 的下一边界时间戳.
+        原因：DST 切换日的 00:00 相隔 23/25 小时，直接加减 86400 会早切或晚切一小时.
+        """
         if self.when not in BOUNDARY_WHEN:
-            return result
-
-        moment = time.gmtime(current) if self.utc else time.localtime(current)
-        current_hour, current_minute, current_second = moment[3], moment[4], moment[5]
-        current_day = moment[6]
+            return current + self._step
         at_time = self.at_time or datetime.time(0, 0, 0)
-        target_seconds = (at_time.hour * 60 + at_time.minute) * 60 + at_time.second
-        now_seconds = (current_hour * 60 + current_minute) * 60 + current_second
-        remaining = target_seconds - now_seconds
-        if remaining <= 0:
-            # 今天的目标时刻已经到达或过去(例如 at_time=00:00 而现在正好 00:00),
-            # 下一个边界必须是严格未来，避免边界瞬间重复触发轮转.
-            remaining += 86_400
-            current_day = (current_day + 1) % 7
-        result = current + remaining
+        if self.utc:
+            moment = datetime.datetime.fromtimestamp(current, datetime.UTC)
+            candidate = datetime.datetime.combine(moment.date(), at_time, datetime.UTC)
+            if self._weekday is not None:
+                days = (self._weekday - moment.weekday()) % 7
+                if days == 0 and candidate.timestamp() <= current:
+                    days = 7
+                candidate += datetime.timedelta(days=days)
+            elif candidate.timestamp() <= current:
+                candidate += datetime.timedelta(days=1)
+            return candidate.timestamp()
 
+        if tzinfo is None:
+            moment = datetime.datetime.fromtimestamp(current)
+
+            def boundary_for(day: datetime.date) -> float:
+                return datetime.datetime.combine(day, at_time).timestamp()
+
+        else:
+            moment = datetime.datetime.fromtimestamp(current, tzinfo)
+
+            def boundary_for(day: datetime.date) -> float:
+                return datetime.datetime.combine(day, at_time, tzinfo).timestamp()
+
+        candidate_at = boundary_for(moment.date())
+        days = 0
+        if self._weekday is not None:
+            days = (self._weekday - moment.weekday()) % 7
+            if days == 0 and candidate_at <= current:
+                days = 7
+        if candidate_at > current:
+            return boundary_for(moment.date() + datetime.timedelta(days=days))
         if self._weekday is None:
-            return result
-        # 周模式: 再往后推到目标星期.0 是周一(与 W0..W6 对应).
-        if current_day == self._weekday:
-            return result
-        days_to_wait = (
-            self._weekday - current_day if current_day < self._weekday else 6 - current_day + self._weekday + 1
-        )
-        return result + days_to_wait * 86_400
+            return boundary_for(moment.date() + datetime.timedelta(days=1))
+        return boundary_for(moment.date() + datetime.timedelta(days=days))
 
     def _interval_start(self, rollover_at: float) -> float:
         """该区间开始的时间戳(用于归档命名)."""

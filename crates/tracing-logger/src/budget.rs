@@ -4,6 +4,7 @@
 //! 和计数打包; 两者都供 Rust runtime 与 Python runtime 共用.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 /// 字节字段在打包预算中的位数.
 pub(crate) const QUEUE_BYTE_BITS: u32 = 44;
@@ -132,9 +133,11 @@ impl QueueBudget {
 
 /// 固定秒窗口限流.
 ///
-/// 高 32 位是窗口秒, 低 32 位是计数; 一次 CAS 完成换窗口与计数.
+/// 高 32 位是单调窗口秒, 低 32 位是计数; 一次 CAS 完成换窗口与计数.
+/// 窗口起点使用 `Instant`，系统墙钟回拨不会重置配额.
 pub(crate) struct RateLimitState {
     max_per_second: u32,
+    started: Instant,
     state: AtomicU64,
 }
 
@@ -146,6 +149,7 @@ impl RateLimitState {
     pub(crate) fn new(max_per_second: u32) -> Self {
         Self {
             max_per_second,
+            started: Instant::now(),
             state: AtomicU64::new(0),
         }
     }
@@ -160,16 +164,21 @@ impl RateLimitState {
 
     /// 尝试为 `count` 条记录获取本秒配额.
     ///
-    /// 参数：`now` 是当前墙钟秒；
+    /// 参数：`_now` 保留给共享调用方，窗口判断只使用 `started.elapsed()`；
     /// `count` 是本批记录数.
     /// 返回值：本秒仍有足够配额时返回 `true`.
     /// 原因：窗口与计数打包在同一个原子字里，跨秒切换只需一次 CAS；
     /// 即使多个生产者同时跨秒，也只有一个能把旧窗口替换成新窗口.
-    pub(crate) fn allow_n(&self, now: u64, count: usize) -> bool {
+    pub(crate) fn allow_n(&self, _now: u64, count: usize) -> bool {
+        self.allow_n_at_elapsed(self.started.elapsed().as_secs() as u32, count)
+    }
+
+    /// 按显式单调经过时间获取配额，供确定性测试使用.
+    pub(crate) fn allow_n_at_elapsed(&self, now: u32, count: usize) -> bool {
         if count == 0 {
             return true;
         }
-        let now = now & 0xffff_ffff;
+        let now = u64::from(now);
         let max = u64::from(self.max_per_second);
         let count = count as u64;
         let mut current = self.state.load(Ordering::Acquire);
@@ -201,7 +210,7 @@ impl RateLimitState {
 ///
 /// 返回值：自 Unix epoch 起的秒数；
 /// 系统时钟早于 epoch 时返回 0.
-/// 原因：限流只需要整数秒，使用墙钟而不是单调时钟，才能与配置里的“每秒”语义一致.
+/// 原因：轮转调度需要绝对时间；限流使用独立的单调 `Instant` 窗口.
 pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

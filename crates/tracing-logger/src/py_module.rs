@@ -112,6 +112,7 @@ fn validate_format(fmt: &str) -> PyResult<()> {
 /// 标记当前进程已经 fork，禁用依赖父进程线程池的压缩路径.
 #[pyfunction]
 fn after_fork() {
+    py_runtime::reset_writer_thread_after_fork();
     crate::compress::note_after_fork();
 }
 
@@ -139,6 +140,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py.get_type::<lock::InstanceLockedError>(),
     )?;
     m.add_function(wrap_pyfunction!(py_sink::encoding_supported, m)?)?;
+    m.add_function(wrap_pyfunction!(py_sink::encoding_errors_supported, m)?)?;
     m.add_function(wrap_pyfunction!(validate_format, m)?)?;
     m.add_function(wrap_pyfunction!(after_fork, m)?)?;
     m.add_function(wrap_pyfunction!(py_runtime::is_writer_thread, m)?)?;

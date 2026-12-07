@@ -11,6 +11,7 @@ import datetime
 import io
 import json
 import os
+import re
 import stat
 import sys
 import threading
@@ -238,14 +239,62 @@ def test_console_sink_write_many_without_color():
     assert "".join(stream.parts) == "a\nb\n"
 
 
+@pytest.mark.parametrize("started_at", [float("nan"), float("inf"), float("-inf")])
+def test_time_rotation_rejects_non_finite_start(started_at):
+    with pytest.raises(ValueError, match="finite"):
+        tl.TimeRotation("S", started_at=started_at)
+
+
+def test_str_subclass_cannot_forge_native_sink_bytes(tmp_path):
+    class ForgedStr(str):
+        def encode(self, *args, **kwargs):
+            return b"forged"
+
+    path = tmp_path / "unicode.log"
+    sink = tl.FileSink(path)
+    try:
+        sink._native.write(ForgedStr("real"))
+        sink._native.write_many([ForgedStr("real-batch")])
+        sink.flush()
+    finally:
+        sink.close()
+    assert path.read_text(encoding="utf-8").splitlines() == ["real", "real-batch"]
+
+
+def test_date_fmt_microseconds_keeps_timezone_and_distinct_values(tmp_path):
+    import re
+
+    config = tl.LoggerConfig(
+        base_path=tmp_path,
+        name="microseconds-zone",
+        when=None,
+        fmt="%(asctime)s %(message)s",
+        date_fmt="%Y-%m-%d %H:%M:%S.%f %z %Z",
+    )
+    tl.setup_logging(config)
+    log = tl.get_logger("microseconds-zone")
+    log.info("first")
+    log.info("second")
+    assert log.flush(timeout=10)
+    lines = config.file_path().read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    for line in lines:
+        assert re.match(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{6} [+-]\d{4} \S+ ", line)
+    # 同一毫秒前缀缓存不得复用旧微秒.
+    assert lines[0].split()[1] != lines[1].split()[1]
+
+
 def test_file_sink_write_block_colors_custom_format(tmp_path):
     # 自定义 fmt 不含 `::LEVEL]`，从文本反推级别会失败；write_block 带数值级别，
     # 必须仍能上色.
     path = tmp_path / "color.log"
     sink = tl.FileSink(path, color=True, rotation=None)
-    sink.write_block(40, "custom-format line")
-    sink.flush()
-    payload = path.read_bytes().decode("utf-8")
+    try:
+        sink.write_block(40, "custom-format line")
+        sink.flush()
+        payload = path.read_bytes().decode("utf-8")
+    finally:
+        sink.close()
     assert "\x1b[" in payload
     assert "custom-format line" in payload
 
@@ -1470,7 +1519,7 @@ def test_console_block_colors_custom_format_by_level_number():
     assert "\033[1;31m" in output
 
 
-def test_mixed_sync_async_batched_stress_loses_nothing(tmp_path):
+def test_mixed_sync_async_batched_stress_loses_nothing(tmp_path, capsys):
     import asyncio
     import threading
 
@@ -1513,8 +1562,17 @@ def test_mixed_sync_async_batched_stress_loses_nothing(tmp_path):
     tl.shutdown(timeout=20)
 
     lines = path.read_text(encoding="utf-8").splitlines()
-    assert len(lines) == 1000
-    assert len(set(lines)) == 1000
+    stderr_lines = [
+        line
+        for line in capsys.readouterr().err.splitlines()
+        if re.fullmatch(r"(?:t[0-3]|a)-\d+", line)
+    ]
+    combined = lines + stderr_lines
+    expected = {
+        f"t{worker_id}-{index}" for worker_id in range(4) for index in range(200)
+    } | {f"a-{index}" for index in range(200)}
+    assert len(combined) == 1000
+    assert set(combined) == expected
 
 
 def test_file_sink_can_reopen_after_fork_discard(tmp_path):
@@ -1689,6 +1747,27 @@ def test_get_child_inherits_parent_config_and_filters(tmp_path):
     assert sink.lines == ["child-visible"]
 
 
+def test_get_child_existing_logger_inherits_late_parent_filters(tmp_path):
+    tl.setup_logging(
+        _config(tmp_path, "parent-existing", sinks=(tl.NullSink(),))
+    )
+    parent = tl.get_logger("parent-existing")
+    child = tl.get_logger(
+        "parent-existing.child",
+        config=_config(tmp_path, "parent-existing.child", sinks=(tl.NullSink(),)),
+    )
+
+    class DropAll(tl.Filter):
+        def filter(self, record: object) -> bool:
+            return False
+
+    parent.addFilter(DropAll())
+    assert parent.getChild("child") is child
+    assert len(child.filters) == 1
+    child.info("must-be-filtered")
+    assert child.health()["accepted"] == 0
+
+
 def test_handler_filter_applies_only_to_that_handler(tmp_path):
     filtered_sink = _ListSink()
     all_sink = _ListSink()
@@ -1743,10 +1822,70 @@ def test_initial_handler_filters_get_a_dedicated_lane(tmp_path):
     health = log.health()
     workers = {worker["name"]: worker for worker in health["workers"]}
     assert any(name.endswith("#filtered") for name in workers)
-    # 同一条记录会进入多个 lane，但 emitted 是记录数，不能按 lane 相加.
+    # 同一条记录会进入多个 lane，账本按唯一记录计数，不能按 lane 相加.
     assert health["emitted"] == 2
+    assert health["accepted"] == 2
+    assert health["delivered"] == 2
+    assert health["filtered"] == 0
     assert filtered_sink.lines == ["keep"]
     assert all_sink.lines == ["keep", "health"]
+
+
+def test_dynamic_main_filter_does_not_hide_other_lane_delivery(tmp_path):
+    main_sink = _ListSink()
+    filtered_sink = _ListSink()
+
+    class DropAll(tl.Filter):
+        def filter(self, record: object) -> bool:
+            return False
+
+    class KeepAll(tl.Filter):
+        def filter(self, record: object) -> bool:
+            return True
+
+    main_handler = tl.Handler("main", main_sink)
+    filtered_handler = tl.Handler("filtered", filtered_sink, filters=(KeepAll(),))
+    tl.setup_logging(
+        _config(
+            tmp_path,
+            "dynamic-lane-accounting",
+            fmt="%(message)s",
+            sinks=(main_handler, filtered_handler),
+        )
+    )
+    # 动态过滤器不迁移 lane：main 仍收记录但过滤，filtered lane 正常写出.
+    main_handler.addFilter(DropAll())
+    log = tl.get_logger("dynamic-lane-accounting")
+    log.info("delivered-elsewhere")
+    assert log.flush(timeout=10)
+
+    health = log.health()
+    assert health["emitted"] == health["accepted"] == 1
+    assert health["delivered"] == 1
+    assert health["filtered"] == 0
+    assert main_sink.lines == []
+    assert filtered_sink.lines == ["delivered-elsewhere"]
+
+
+def test_filtered_only_lane_uses_user_logger_name_and_counts_rejections(tmp_path):
+    sink = _ListSink()
+
+    class DropAll(tl.Filter):
+        def filter(self, record: object) -> bool:
+            return False
+
+    handler = tl.Handler("filtered", sink, filters=(DropAll(),))
+    tl.setup_logging(
+        _config(tmp_path, "visible-name", fmt="%(name)s %(message)s", sinks=(handler,))
+    )
+    log = tl.get_logger("visible-name")
+    log.info("dropped")
+    assert log.flush(timeout=10)
+    health = log.health()
+    assert health["emitted"] == health["accepted"] == 1
+    assert health["delivered"] == 0
+    assert health["filtered"] == 1
+    assert sink.lines == []
 
 
 def test_isolated_python_sinks_get_their_own_lane(tmp_path):

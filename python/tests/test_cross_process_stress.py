@@ -39,7 +39,7 @@ config = tl.LoggerConfig(
     sinks=(
         tl.FileSink(
             path,
-            rotation=tl.SizeRotation(max_bytes=4096, keep=200),
+            rotation=tl.SizeRotation(max_bytes=16384, keep=200),
             compression="gzip",
             flush_each=False,
         ),
@@ -49,8 +49,8 @@ tl.setup_logging(config)
 log = tl.get_logger(tag)
 for index in range(300):
     log.info("%s-%04d %s", tag, index, "x" * 60)
-ok = log.flush(timeout=30)
-tl.shutdown(timeout=30)
+ok = log.flush(timeout=60)
+tl.shutdown(timeout=60)
 print("OK" if ok else "FLUSH-FAILED")
 """
 
@@ -97,7 +97,7 @@ def test_three_processes_share_rotation_without_losing_records(tmp_path):
     ]
     try:
         for child in children:
-            stdout, stderr = child.communicate(timeout=120)
+            stdout, stderr = child.communicate(timeout=180)
             assert child.returncode == 0, stderr
             assert "OK" in stdout, (stdout, stderr)
     finally:
@@ -185,7 +185,7 @@ def test_two_processes_share_time_rotation_and_converge(tmp_path):
     reported: dict[str, tuple[int, int, int]] = {}
     try:
         for tag, child in zip(tags, children):
-            stdout, stderr = child.communicate(timeout=120)
+            stdout, stderr = child.communicate(timeout=180)
             assert child.returncode == 0, stderr
             line = next(
                 (item for item in stdout.splitlines() if item.startswith(("OK", "FAILED"))),

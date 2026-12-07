@@ -136,6 +136,13 @@ def test_exception_message_newlines_cannot_forge_records(tmp_path):
             assert not line.startswith("[2026-")
 
 
+def test_template_total_padding_budget_is_bounded(tmp_path):
+    """多个单独合法的字段也不能合起来放大到不受控的模板输出."""
+    fmt = "%(message)65536s" * 17
+    with pytest.raises(ValueError, match="padding budget"):
+        _setup(tmp_path / "budget.log", "padding-budget", fmt)
+
+
 @pytest.mark.parametrize(
     "fmt",
     [
@@ -143,6 +150,9 @@ def test_exception_message_newlines_cannot_forge_records(tmp_path):
         "%(message",  # 缺右括号
         "%(message)q",  # 不支持的转换符
         "%(message)999999999999999999999999s",  # 宽度溢出
+        "%(message)1000000s",  # 宽度超过资源上限
+        "%(message).999999999999999999999999s",  # 精度溢出不能静默变成 0
+        "%(message).100000s",  # 精度超过资源上限
         "%",  # 孤立百分号
         "%(message)s %",  # 尾部孤立百分号
     ],

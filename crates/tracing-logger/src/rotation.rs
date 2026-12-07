@@ -11,9 +11,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{
-    Datelike, Days, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone,
-    Timelike, Utc,
+use jiff::{
+    civil::{Date, DateTime, Time},
+    tz::{AmbiguousOffset, TimeZone},
+    Span, Timestamp,
 };
 
 use crate::compress::{strip_suffix, with_extension};
@@ -21,6 +22,14 @@ use crate::compress::{strip_suffix, with_extension};
 /// 一天的秒数；
 /// 时间轮转的最小换算单位.
 const DAY_SECONDS: i64 = 86_400;
+
+/// 把 Unix 秒与纳秒转换为 `jiff` 时间戳.
+///
+/// 参数：`seconds` 是 epoch 秒；`nanos` 是纳秒部分.
+/// 返回：有效时间戳；超出 `jiff` 表示范围时为 `None`.
+fn timestamp_from_parts(seconds: i64, nanos: i32) -> Option<Timestamp> {
+    Timestamp::new(seconds, nanos).ok()
+}
 
 /// 时间轮转的内部粒度分类.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,14 +77,15 @@ impl TimeVariant {
     /// 参数：`interval` 是粒度倍数.
     /// 返回值：秒数；
     /// 仅用于非边界粒度，边界粒度由日历计算.
-    fn step_seconds(self, interval: i64) -> i64 {
-        match self {
-            Self::Second => interval,
-            Self::Minute => 60 * interval,
-            Self::Hour => 3_600 * interval,
-            Self::Day | Self::Midnight => DAY_SECONDS * interval,
-            Self::Week => DAY_SECONDS * 7 * interval,
-        }
+    fn step_seconds(self, interval: i64) -> Option<i64> {
+        let multiplier = match self {
+            Self::Second => 1,
+            Self::Minute => 60,
+            Self::Hour => 3_600,
+            Self::Day | Self::Midnight => DAY_SECONDS,
+            Self::Week => DAY_SECONDS.checked_mul(7)?,
+        };
+        interval.checked_mul(multiplier)
     }
 
     /// 是否按日历边界触发（午夜/每周），而不是“当前 + 间隔”.
@@ -105,8 +115,7 @@ impl TimeVariant {
 pub struct TimeRotation {
     /// 归一化后的粒度标签，如 `S`、`H`、`MIDNIGHT`、`W0`.
     pub when: String,
-    /// 粒度倍数；
-    /// 边界粒度只允许 1.
+    /// 粒度倍数；边界粒度只允许 1.
     pub interval: i64,
     /// 边界模式的触发时刻（时、分、秒）.
     pub at_time: (u8, u8, u8),
@@ -129,6 +138,36 @@ pub struct TimeRotation {
 }
 
 impl TimeRotation {
+    /// 返回归一化后的粒度标签.
+    pub fn when(&self) -> &str {
+        &self.when
+    }
+
+    /// 返回粒度倍数.
+    pub const fn interval(&self) -> i64 {
+        self.interval
+    }
+
+    /// 返回边界模式的触发时刻.
+    pub const fn at_time(&self) -> (u8, u8, u8) {
+        self.at_time
+    }
+
+    /// 返回是否使用 UTC.
+    pub const fn utc(&self) -> bool {
+        self.utc
+    }
+
+    /// 返回保留的归档数量.
+    pub const fn keep(&self) -> usize {
+        self.keep
+    }
+
+    /// 返回下一次轮转的绝对 UNIX 秒.
+    pub const fn rollover_at(&self) -> f64 {
+        self.rollover_at
+    }
+
     /// 解析并校验时间轮转配置.
     ///
     /// 参数：`when` 是粒度标签；`interval` 是倍数；`at_time` 是边界触发时刻；
@@ -166,6 +205,13 @@ impl TimeRotation {
         if at_time.0 > 23 || at_time.1 > 59 || at_time.2 > 59 {
             return Err("at_time hour/minute/second is out of range".to_string());
         }
+        let started_at = started_at.unwrap_or_else(now_secs);
+        if !started_at.is_finite() {
+            return Err("started_at must be finite".to_string());
+        }
+        let step = variant
+            .step_seconds(interval)
+            .ok_or_else(|| "rotation interval is too large".to_string())?;
         let mut rotation = Self {
             when: normalized,
             interval,
@@ -174,28 +220,36 @@ impl TimeRotation {
             keep,
             variant,
             weekday,
-            step: variant.step_seconds(interval),
+            step,
             anchored: false,
             rollover_at: 0.0,
         };
-        rotation.rollover_at = rotation.compute_rollover(started_at.unwrap_or_else(now_secs));
+        rotation.rollover_at = rotation.compute_rollover(started_at);
+        if !rotation.rollover_at.is_finite() || rotation.rollover_at <= started_at {
+            return Err("rotation schedule cannot advance from started_at".to_string());
+        }
         Ok(rotation)
     }
 
     /// 时间策略不关心大小；
     /// `now` 由调用方传入，批量写时每批只取一次时钟.
     pub fn should_rollover(&self, _size: u64, now: f64) -> bool {
-        now >= self.rollover_at
+        now.is_finite() && self.rollover_at.is_finite() && now >= self.rollover_at
     }
 
     /// 用现有文件的 mtime 锚定轮转计划.
     /// 只在首次打开时生效一次.
     pub fn on_open(&mut self, started_at: f64) {
-        if self.anchored || started_at <= 0.0 {
+        if self.anchored || !started_at.is_finite() || started_at <= 0.0 {
             return;
         }
         self.anchored = true;
-        self.rollover_at = self.compute_rollover(started_at);
+        let next = self.compute_rollover(started_at);
+        self.rollover_at = if next.is_finite() && next > started_at {
+            next
+        } else {
+            f64::MAX
+        };
     }
 
     /// 外部轮转导致活动文件身份变化后，按新文件的 mtime 重算下一次边界.
@@ -208,19 +262,21 @@ impl TimeRotation {
     /// 保证计划严格落在未来；mtime 不可用时退回当前时间.
     pub fn reanchor(&mut self, started_at: f64) {
         let now = now_secs();
-        let base = if started_at > 0.0 {
+        let base = if started_at.is_finite() && started_at > 0.0 {
             started_at.max(now)
         } else {
             now
         };
         let mut next = self.compute_rollover(base);
-        if next <= now {
-            // mtime 恰好落在边界秒上时 compute_rollover 可能等于 now；
-            // 向前推一秒，避免下一批立刻再次触发轮转.
+        if !next.is_finite() || next <= now {
             next = self.compute_rollover(now + 1.0);
         }
         self.anchored = true;
-        self.rollover_at = next;
+        self.rollover_at = if next.is_finite() && next > now {
+            next
+        } else {
+            f64::MAX
+        };
     }
 
     /// 时间轮转只需要把活动文件改名成带时间戳的归档，不移动历史归档.
@@ -243,26 +299,27 @@ impl TimeRotation {
             return self.rollover_at - self.step as f64;
         }
         let seconds = self.rollover_at.floor() as i64;
-        let nanos = ((self.rollover_at - self.rollover_at.floor()) * 1_000_000_000.0) as u32;
-        let Some(current) = Local.timestamp_opt(seconds, nanos).single() else {
+        let nanos = ((self.rollover_at - self.rollover_at.floor()) * 1_000_000_000.0) as i32;
+        let Some(timestamp) = timestamp_from_parts(seconds, nanos) else {
             return self.rollover_at - self.step as f64;
         };
-        let days = if self.weekday.is_some() { 7_u64 } else { 1_u64 };
-        let previous_date = current.date_naive() - Days::new(days);
-        let Some(at_time) = NaiveTime::from_hms_opt(
-            u32::from(self.at_time.0),
-            u32::from(self.at_time.1),
-            u32::from(self.at_time.2),
-        ) else {
+        let current = timestamp.to_zoned_datetime(TimeZone::system());
+        let days = if self.weekday.is_some() { 7_i64 } else { 1_i64 };
+        let Some(previous_date) = current.date().checked_sub(Span::new().days(days)).ok() else {
             return self.rollover_at - self.step as f64;
         };
-        let previous = previous_date.and_time(at_time);
-        match Local.from_local_datetime(&previous) {
-            LocalResult::Single(datetime) => datetime.timestamp() as f64,
-            LocalResult::Ambiguous(earliest, _) => earliest.timestamp() as f64,
-            // 春季 02:30 这类本地时间不存在：退回绝对减法，至少不 panic.
-            LocalResult::None => self.rollover_at - self.step as f64,
-        }
+        let at_time = Time::midnight()
+            .with()
+            .hour(i8::try_from(self.at_time.0).unwrap_or(0))
+            .minute(i8::try_from(self.at_time.1).unwrap_or(0))
+            .second(i8::try_from(self.at_time.2).unwrap_or(0))
+            .build();
+        let Ok(at_time) = at_time else {
+            return self.rollover_at - self.step as f64;
+        };
+        let previous = previous_date.to_datetime(at_time);
+        self.naive_to_timestamp(previous)
+            .unwrap_or(self.rollover_at - self.step as f64)
     }
 
     /// 计算下一次轮转时间，并把 DST 造成的本地偏移变化折算进去.
@@ -273,36 +330,33 @@ impl TimeRotation {
     /// 会漂移一小时.
     pub fn advance(&mut self, now: f64) {
         // 组合轮转里由“大小”触发时, FileSink 也会调用 advance(now).
-        // 如果现在还没到
-        // 当前时间边界, 重排计划会把下一次时间轮转推后一个完整 step; 大小轮转比时间
-        // 粒度更频繁时, 时间轮转将永远不会触发.
-        // 只有真正越过边界才允许重排.
-        if now < self.rollover_at {
+        // 如果现在还没到当前时间边界, 重排计划会把下一次时间轮转推后一个完整 step.
+        if !now.is_finite() || now < self.rollover_at {
             return;
         }
-        let mut next = self.compute_rollover(now);
-        while next <= now {
-            next += self.step as f64;
-        }
-        if self.utc {
-            self.rollover_at = next;
+        if !self.variant.is_boundary() {
+            // 非边界粒度用代数跳步，避免秒级计划落后多年时逐秒循环.
+            let elapsed = now - self.rollover_at;
+            let steps = (elapsed / self.step as f64).floor();
+            let mut next = self.rollover_at + steps * self.step as f64;
+            if next <= now {
+                next += self.step as f64;
+            }
+            self.rollover_at = if next.is_finite() && next > now {
+                next
+            } else {
+                f64::MAX
+            };
             return;
         }
-        // 本地墙钟边界必须跨过 DST 跳变.
-        // 旧逻辑只对 W0..W6 修正，导致每天/MIDNIGHT
-        // 的触发点在春季前拨/秋季回拨后漂移一小时.
-        let offset_now = local_offset_seconds(now);
-        let offset_next = local_offset_seconds(next);
-        if offset_now != offset_next {
-            next += (offset_now - offset_next) as f64;
-        }
-        if next <= now {
-            // DST 回拨可能把修正后的 next 拉回到 now 之前；
-            // 保证至少前进一个周期，
-            // 否则下一次写入会立刻再次触发轮转（同一小时反复切文件）.
-            next = now + self.step as f64;
-        }
-        self.rollover_at = next;
+        // 边界粒度直接按目标时区计算 now 之后的下一个墙钟时刻，
+        // 每次都重新解析 DST，不能用固定秒数循环推进.
+        let next = self.compute_rollover(now);
+        self.rollover_at = if next.is_finite() && next > now {
+            next
+        } else {
+            f64::MAX
+        };
     }
 
     /// 计算从 `current` 起算的下一个轮转绝对时间.
@@ -311,66 +365,58 @@ impl TimeRotation {
     /// 返回值：非边界粒度返回 `current + step`，边界粒度返回下一个目标时刻.
     /// 原因：边界模式按墙钟时分秒触发，不能简单加固定秒数.
     pub fn compute_rollover(&self, current: f64) -> f64 {
+        let timezone = if self.utc {
+            TimeZone::UTC
+        } else {
+            TimeZone::system()
+        };
+        self.compute_rollover_with_zone(current, &timezone)
+    }
+
+    /// 在显式时区中计算下一个边界，供确定性 DST 测试复用.
+    fn compute_rollover_with_zone(&self, current: f64, timezone: &TimeZone) -> f64 {
+        if !current.is_finite() {
+            return f64::NAN;
+        }
         if !self.variant.is_boundary() {
             return current + self.step as f64;
         }
-        let (current_hour, current_minute, current_second, current_day) =
-            self.local_components(current);
-        let target_seconds =
-            (self.at_time.0 as i64 * 60 + self.at_time.1 as i64) * 60 + self.at_time.2 as i64;
-        let now_seconds =
-            (current_hour as i64 * 60 + current_minute as i64) * 60 + current_second as i64;
-        let mut remaining = target_seconds - now_seconds;
-        let mut day = current_day;
-        if remaining < 0 {
-            remaining += DAY_SECONDS;
-            day = (day + 1) % 7;
-        }
-        let result = current + remaining as f64;
-        let Some(target_weekday) = self.weekday else {
-            return result;
+        let seconds = current.floor() as i64;
+        let nanos = ((current - current.floor()) * 1_000_000_000.0) as i32;
+        let Some(timestamp) = timestamp_from_parts(seconds, nanos) else {
+            return f64::NAN;
         };
-        if day as u32 == target_weekday {
-            return result;
-        }
-        let days_to_wait = if (day as u32) < target_weekday {
-            target_weekday - day as u32
-        } else {
-            6 - day as u32 + target_weekday + 1
+        let datetime = timezone.to_datetime(timestamp);
+        let target_time = match Time::midnight()
+            .with()
+            .hour(i8::try_from(self.at_time.0).unwrap_or(0))
+            .minute(i8::try_from(self.at_time.1).unwrap_or(0))
+            .second(i8::try_from(self.at_time.2).unwrap_or(0))
+            .build()
+        {
+            Ok(time) => time,
+            Err(_) => return current + self.step as f64,
         };
-        result + f64::from(days_to_wait) * DAY_SECONDS as f64
-    }
-
-    /// 取时间戳在目标时区下的时/分/秒与星期.
-    ///
-    /// 参数：`timestamp` 是 Unix 秒（浮点）.
-    /// 返回值：`(时, 分, 秒, 星期)`，星期为 0=周一；
-    /// 时区数据异常时回退全 0.
-    /// 原因：边界模式需要按本地日历判断“是否已过当天触发点”，不能只用秒差.
-    fn local_components(&self, timestamp: f64) -> (u32, u32, u32, i64) {
-        let seconds = timestamp.floor() as i64;
-        let nanos = ((timestamp - timestamp.floor()) * 1_000_000_000.0) as u32;
-        if self.utc {
-            match Utc.timestamp_opt(seconds, nanos) {
-                LocalResult::Single(dt) => (
-                    dt.hour(),
-                    dt.minute(),
-                    dt.second(),
-                    i64::from(dt.weekday().num_days_from_monday()),
-                ),
-                _ => (0, 0, 0, 0),
+        let current_day = i64::from(datetime.weekday().to_monday_zero_offset());
+        let mut days_to_wait = match self.weekday {
+            Some(target) => (i64::from(target) - current_day + 7) % 7,
+            None => 0,
+        };
+        for _ in 0..2 {
+            let Ok(target_date) = datetime.date().checked_add(Span::new().days(days_to_wait))
+            else {
+                return f64::NAN;
+            };
+            let target_naive = target_date.to_datetime(target_time);
+            if let Some(next) = Self::naive_to_schedule_timestamp_in_zone(target_naive, timezone) {
+                if next > current {
+                    return next;
+                }
             }
-        } else {
-            match Local.timestamp_opt(seconds, nanos) {
-                LocalResult::Single(dt) => (
-                    dt.hour(),
-                    dt.minute(),
-                    dt.second(),
-                    i64::from(dt.weekday().num_days_from_monday()),
-                ),
-                _ => (0, 0, 0, 0),
-            }
+            // 正好落在边界上时取下一个周期；周模式必须跳一周，日模式跳一天.
+            days_to_wait += if self.weekday.is_some() { 7 } else { 1 };
         }
+        f64::NAN
     }
 
     /// 把时间戳格式化为归档名中的时间部分.
@@ -380,20 +426,20 @@ impl TimeRotation {
     /// 时区转换失败时回退 `1970-01-01`，保证目录扫描仍可继续.
     fn format_stamp(&self, timestamp: f64) -> String {
         let seconds = timestamp.floor() as i64;
-        let nanos = ((timestamp - timestamp.floor()) * 1_000_000_000.0) as u32;
+        let nanos = ((timestamp - timestamp.floor()) * 1_000_000_000.0) as i32;
         let pattern = self.variant.suffix();
-        if self.utc {
-            Utc.timestamp_opt(seconds, nanos)
-                .single()
-                .map(|dt| dt.format(pattern).to_string())
-                .unwrap_or_else(|| "1970-01-01".to_string())
+        let Some(timestamp) = timestamp_from_parts(seconds, nanos) else {
+            return "1970-01-01".to_string();
+        };
+        let timezone = if self.utc {
+            TimeZone::UTC
         } else {
-            Local
-                .timestamp_opt(seconds, nanos)
-                .single()
-                .map(|dt| dt.format(pattern).to_string())
-                .unwrap_or_else(|| "1970-01-01".to_string())
-        }
+            TimeZone::system()
+        };
+        timezone
+            .to_datetime(timestamp)
+            .strftime(pattern)
+            .to_string()
     }
 
     /// 解析任意受支持粒度的归档时间戳.
@@ -407,12 +453,12 @@ impl TimeRotation {
         // 按从细到粗解析，兼容切换粒度后的旧文件.
         const PATTERNS: [&str; 3] = ["%Y-%m-%d_%H-%M-%S", "%Y-%m-%d_%H-%M", "%Y-%m-%d_%H"];
         for pattern in PATTERNS {
-            if let Ok(naive) = NaiveDateTime::parse_from_str(suffix, pattern) {
+            if let Ok(naive) = DateTime::strptime(pattern, suffix) {
                 return self.naive_to_timestamp(naive);
             }
         }
-        let date = NaiveDate::parse_from_str(suffix, "%Y-%m-%d").ok()?;
-        self.naive_to_timestamp(date.and_hms_opt(0, 0, 0)?)
+        let date = Date::strptime("%Y-%m-%d", suffix).ok()?;
+        self.naive_to_timestamp(date.to_datetime(Time::midnight()))
     }
 
     /// 把本地/UTC 的朴素时间转换为 Unix 秒.
@@ -421,15 +467,29 @@ impl TimeRotation {
     /// 返回值：Unix 秒；
     /// 本地时间落入 DST 跳变空洞时返回 `None`.
     /// 原因：模糊时间（回拨）取较早一次，与归档命名“尽量不重复”的取舍一致.
-    fn naive_to_timestamp(&self, naive: NaiveDateTime) -> Option<f64> {
-        if self.utc {
-            return Some(naive.and_utc().timestamp() as f64);
-        }
-        match Local.from_local_datetime(&naive) {
-            LocalResult::Single(dt) => Some(dt.timestamp() as f64),
-            LocalResult::Ambiguous(earliest, _) => Some(earliest.timestamp() as f64),
-            LocalResult::None => None,
-        }
+    fn naive_to_timestamp(&self, naive: DateTime) -> Option<f64> {
+        let timezone = if self.utc {
+            TimeZone::UTC
+        } else {
+            TimeZone::system()
+        };
+        naive_to_timestamp_with_zone(naive, &timezone)
+    }
+
+    /// 计算轮转计划时解析朴素时间；DST 空洞取兼容的较晚时刻.
+    ///
+    /// 参数：`naive` 是目标日历时间；`timezone` 是解析时区.
+    /// 返回：可调度的 Unix 秒；时区数据异常时返回 `None`.
+    /// 原因：计划不能落在不存在的 02:30，使用 `compatible` 映射到 03:30；
+    /// 模糊时间仍取较早一次，避免同一归档区间重复.
+    fn naive_to_schedule_timestamp_in_zone(naive: DateTime, timezone: &TimeZone) -> Option<f64> {
+        let ambiguous = timezone.to_ambiguous_zoned_datetime(naive);
+        let timestamp = match ambiguous.offset() {
+            AmbiguousOffset::Unambiguous { .. } => ambiguous.unambiguous().ok()?,
+            AmbiguousOffset::Fold { .. } => ambiguous.earlier().ok()?,
+            AmbiguousOffset::Gap { .. } => ambiguous.compatible().ok()?,
+        };
+        Some(timestamp.timestamp().as_second() as f64)
     }
 
     /// 解析归档路径名中的逻辑时间戳.
@@ -513,18 +573,20 @@ impl TimeRotation {
     }
 }
 
-/// 返回指定时刻的本地时区偏移（秒）.
+/// 在指定时区解析朴素日历时间，并保留既有 DST 语义.
 ///
-/// 参数：`timestamp` 是 Unix 秒.
-/// 返回值：本地时间减 UTC 的秒数；
-/// 时区数据异常时回退 0.
-fn local_offset_seconds(timestamp: f64) -> i64 {
-    let seconds = timestamp.floor() as i64;
-    Local
-        .timestamp_opt(seconds, 0)
-        .single()
-        .map(|dt| i64::from(dt.offset().fix().local_minus_utc()))
-        .unwrap_or(0)
+/// 参数：`naive` 是不带时区的日历时间；`timezone` 是解析目标时区.
+/// 返回：Unix 秒；DST 空洞返回 `None`，模糊时间取较早一次.
+/// 原因：`chrono` 的 `LocalResult` 语义需要显式迁移到 `jiff`，避免春季空洞被
+/// 静默夹到有效时刻，或秋季模糊时间被解析成较晚的一次.
+fn naive_to_timestamp_with_zone(naive: DateTime, timezone: &TimeZone) -> Option<f64> {
+    let ambiguous = timezone.to_ambiguous_zoned_datetime(naive);
+    let timestamp = match ambiguous.offset() {
+        AmbiguousOffset::Unambiguous { .. } => ambiguous.unambiguous().ok()?,
+        AmbiguousOffset::Fold { .. } => ambiguous.earlier().ok()?,
+        AmbiguousOffset::Gap { .. } => return None,
+    };
+    Some(timestamp.timestamp().as_second() as f64)
 }
 
 /// 当前 Unix 秒（浮点）.
@@ -541,15 +603,17 @@ fn now_secs() -> f64 {
 /// 拆分活动文件路径为目录与文件名.
 ///
 /// 参数：`path` 是活动日志路径.
-/// 返回值：`(父目录, 文件名)`；
-/// 无父目录时第一项为 `None`.
+/// 返回值：`(父目录, UTF-8 文件名)`；
+/// 裸相对文件的父目录归一为 `.`，非 UTF-8 基名返回 `None`，避免 lossy 匹配误删其他命名空间.
 fn split_path(path: &Path) -> (Option<&Path>, String) {
-    (
-        path.parent(),
-        path.file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-    )
+    let Some(base) = path.file_name().and_then(|name| name.to_str()) else {
+        return (None, String::new());
+    };
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .or_else(|| Some(Path::new(".")));
+    (parent, base.to_owned())
 }
 
 /// 在完整文件名后追加 `.suffix`，返回同目录新路径.
@@ -605,19 +669,25 @@ impl SizeRotation {
     ///
     /// 参数：`file_path` 是活动日志路径.
     /// 返回值：`(源, 目标)` 列表，最后一步是活动文件改成 `.1`.
+    /// 错误：无；超出 `keep` 或下一序号无法表示的归档被忽略，由后续 `stale` 清理.
+    /// 原因：一次轮转最多移动 `keep` 个旧归档；否则异常多的编号文件会在轮转时同时
+    /// 打开大量句柄，导致轮转永久退避.忽略的极端名称不能阻塞正常轮转.
     pub fn archive_steps(&self, file_path: &Path) -> Vec<(PathBuf, PathBuf)> {
-        let mut steps = Vec::new();
-        let mut archives = self.archives(file_path);
+        let keep = u64::try_from(self.keep).unwrap_or(u64::MAX);
+        let mut archives = self.scan_limited(file_path, false, Some(keep));
         archives.sort_by_key(|path| self.index_of(path).unwrap_or(0));
+        let mut steps = Vec::with_capacity(archives.len().saturating_add(1));
         for archive in archives.into_iter().rev() {
-            if let Some(number) = self.index_of(&archive) {
-                // 目标基于原始文件名构造：`<file>.<n+1>`，不能变成 `<file>.<n>.<n+1>`；
-                // 压缩归档保留自己的后缀.
-                steps.push((
-                    archive.clone(),
-                    with_index_like(&archive, file_path, number + 1),
-                ));
-            }
+            let Some(number) = self.index_of(&archive) else {
+                continue;
+            };
+            let Some(next) = number.checked_add(1) else {
+                continue;
+            };
+            // 目标基于原始文件名构造：`<file>.<n+1>`，不能变成 `<file>.<n>.<n+1>`；
+            // 压缩归档保留自己的后缀.
+            let target = with_index_like(&archive, file_path, next);
+            steps.push((archive, target));
         }
         steps.push((file_path.to_path_buf(), with_index(file_path, 1)));
         steps
@@ -644,6 +714,16 @@ impl SizeRotation {
     /// 返回值：同目录下符合前缀与后缀规则的普通文件.
     /// 原因：只认本策略写过的名字，避免误删同目录其他日志.
     fn scan(&self, file_path: &Path, legacy: bool) -> Vec<PathBuf> {
+        self.scan_limited(file_path, legacy, None)
+    }
+
+    /// 扫描编号不超过 `max_index` 的归档；`None` 表示不限制.
+    ///
+    /// 参数：`file_path` 是活动日志路径；`legacy` 选择历史格式；
+    /// `max_index` 是本次轮转愿意移动的最大编号.
+    /// 返回值：匹配且编号受控的普通文件.
+    /// 原因：轮转只需要移动保留窗口内的归档，不能为了构造步骤收集全部异常文件.
+    fn scan_limited(&self, file_path: &Path, legacy: bool, max_index: Option<u64>) -> Vec<PathBuf> {
         let (directory, base) = split_path(file_path);
         let Some(directory) = directory else {
             return Vec::new();
@@ -669,9 +749,14 @@ impl SizeRotation {
             } else {
                 is_size_suffix(rest)
             };
-            if matches {
-                found.push(path);
+            if !matches {
+                continue;
             }
+            if max_index.is_some_and(|limit| self.index_of(&path).is_none_or(|index| index > limit))
+            {
+                continue;
+            }
+            found.push(path);
         }
         found
     }
@@ -682,18 +767,24 @@ impl SizeRotation {
     /// `existing` 是已发现的归档.
     /// 返回值：超出保留数量应删除的文件.
     /// 原因：编号归档按序号保留，旧版本的“双扩展名”归档按 mtime 补足剩余槽位.
-    /// 注意：`valid.len()` 包含全部编号归档，`skip(self.keep)` 删除最大编号（最旧）.
+    /// 注意：编号大于 `keep` 的稀疏归档也属于过期项，否则它们会阻塞有限的移位窗口.
     pub fn stale(&self, file_path: &Path, existing: &[PathBuf]) -> Vec<PathBuf> {
         let mut valid: Vec<(u64, PathBuf)> = existing
             .iter()
             .filter_map(|path| Some((self.index_of(path)?, path.clone())))
             .collect();
         valid.sort_by_key(|(number, _)| *number);
-        let survivors = valid.len().min(self.keep);
+        let survivors = valid
+            .iter()
+            .filter(|(number, _)| *number <= u64::try_from(self.keep).unwrap_or(u64::MAX))
+            .count()
+            .min(self.keep);
+        let keep = u64::try_from(self.keep).unwrap_or(u64::MAX);
         let mut stale: Vec<PathBuf> = valid
             .into_iter()
-            .skip(self.keep)
-            .map(|(_, path)| path)
+            .enumerate()
+            .filter(|(position, (number, _))| *number > keep || *position >= self.keep)
+            .map(|(_, (_, path))| path)
             .collect();
         let slots = self.keep.saturating_sub(survivors);
         let mut legacy = self.legacy(file_path);
@@ -718,7 +809,8 @@ impl SizeRotation {
         if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
-        rest.parse().ok()
+        let number = rest.parse().ok()?;
+        (number > 0).then_some(number)
     }
 }
 
@@ -728,7 +820,9 @@ impl SizeRotation {
 /// 返回值：去掉压缩后缀后全为 ASCII 数字则为 `true`.
 fn is_size_suffix(rest: &str) -> bool {
     let (rest, _) = strip_suffix(rest);
-    !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit())
+    !rest.is_empty()
+        && rest.bytes().all(|byte| byte.is_ascii_digit())
+        && rest.parse::<u64>().is_ok_and(|number| number > 0)
 }
 
 /// 判断字符串是否为历史版本的双扩展名后缀（`<n>.1`，可带压缩后缀）.
@@ -740,7 +834,9 @@ fn is_legacy_suffix(rest: &str) -> bool {
     let Some(number) = rest.strip_suffix(".1") else {
         return false;
     };
-    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+    !number.is_empty()
+        && number.bytes().all(|byte| byte.is_ascii_digit())
+        && number.parse::<u64>().is_ok_and(|number| number > 0)
 }
 
 /// 读取文件修改时间（Unix 秒）.
@@ -1061,46 +1157,153 @@ mod tests {
     use super::*;
 
     #[test]
-    fn time_advance_before_boundary_keeps_schedule() {
-        let now = 1_700_000_000.0_f64;
-        let mut rotation = TimeRotation::new("D", 1, None, true, 7, Some(now)).unwrap();
-        let planned = rotation.rollover_at;
-        // 模拟大小轮转在时间边界之前触发：不能把下一次时间轮转推后.
-        rotation.advance(now + 3_600.0);
-        assert_eq!(rotation.rollover_at, planned);
+    fn size_rotation_ignores_zero_suffixes() {
+        let rotation = SizeRotation {
+            max_bytes: 1024,
+            keep: 3,
+        };
+        assert_eq!(rotation.index_of(Path::new("app.log.0")), None);
+        assert_eq!(rotation.index_of(Path::new("app.log.0.gz")), None);
+        assert!(!is_size_suffix("0"));
+        assert!(!is_legacy_suffix("0.1"));
+        assert_eq!(rotation.index_of(Path::new("app.log.1")), Some(1));
+        assert_eq!(rotation.index_of(Path::new("app.log.1.gz")), Some(1));
     }
 
     #[test]
+    fn size_rotation_steps_are_bounded_by_keep() {
+        let dir =
+            std::env::temp_dir().join(format!("tracing-rotation-bounded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("test operation failed");
+        let path = dir.join("app.log");
+        for number in 1..=8 {
+            fs::write(dir.join(format!("app.log.{number}")), b"archive")
+                .expect("test operation failed");
+        }
+        let rotation = SizeRotation {
+            max_bytes: 1024,
+            keep: 3,
+        };
+
+        let steps = rotation.archive_steps(&path);
+        assert_eq!(
+            steps.len(),
+            4,
+            "keep=3 permits at most three shifts plus the active file"
+        );
+        assert_eq!(
+            steps,
+            vec![
+                (dir.join("app.log.3"), dir.join("app.log.4")),
+                (dir.join("app.log.2"), dir.join("app.log.3")),
+                (dir.join("app.log.1"), dir.join("app.log.2")),
+                (path.clone(), dir.join("app.log.1")),
+            ]
+        );
+        // 完整扫描仍用于 keep 清理，不能因为轮转步骤限界而隐藏超保留下标.
+        assert_eq!(rotation.archives(&path).len(), 8);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn size_rotation_steps_ignore_unrepresentable_successor() {
+        let dir =
+            std::env::temp_dir().join(format!("tracing-rotation-overflow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("test operation failed");
+        let path = dir.join("app.log");
+        fs::write(dir.join("app.log.1"), b"archive").expect("test operation failed");
+        fs::write(dir.join(format!("app.log.{}", u64::MAX)), b"archive")
+            .expect("test operation failed");
+        fs::write(
+            dir.join("app.log.999999999999999999999999999999"),
+            b"archive",
+        )
+        .expect("test operation failed");
+        let rotation = SizeRotation {
+            max_bytes: 1024,
+            keep: usize::MAX,
+        };
+
+        let steps = rotation.archive_steps(&path);
+        assert_eq!(
+            steps,
+            vec![
+                (dir.join("app.log.1"), dir.join("app.log.2")),
+                (path, dir.join("app.log.1")),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn time_rotation_preserves_public_configuration_fields() {
+        let mut rotation = TimeRotation::new("S", 1, None, false, 3, Some(1_700_000_000.0))
+            .expect("test operation failed");
+        rotation.when = "H".to_string();
+        rotation.interval = 2;
+        rotation.at_time = (1, 2, 3);
+        rotation.utc = true;
+        rotation.keep = 9;
+        rotation.rollover_at = f64::NAN;
+
+        assert_eq!(rotation.when(), "H");
+        assert_eq!(rotation.interval(), 2);
+        assert_eq!(rotation.at_time(), (1, 2, 3));
+        assert!(rotation.utc());
+        assert_eq!(rotation.keep(), 9);
+        assert!(rotation.rollover_at().is_nan());
+        assert!(!rotation.should_rollover(0, 1_700_000_001.0));
+    }
+
+    #[test]
+    fn time_advance_before_boundary_keeps_schedule() {
+        let now = 1_700_000_000.0_f64;
+        let mut rotation =
+            TimeRotation::new("D", 1, None, true, 7, Some(now)).expect("test operation failed");
+        let planned = rotation.rollover_at();
+        // 模拟大小轮转在时间边界之前触发：不能把下一次时间轮转推后.
+        rotation.advance(now + 3_600.0);
+        assert_eq!(rotation.rollover_at(), planned);
+    }
+
+    // Miri 隔离模式不提供真实时钟，依赖当前时间的用例留在普通测试中.
+    #[cfg(not(miri))]
+    #[test]
     fn reanchor_moves_expired_schedule_into_future() {
-        let mut rotation = TimeRotation::new("S", 1, None, false, 3, None).unwrap();
+        let mut rotation =
+            TimeRotation::new("S", 1, None, false, 3, None).expect("test operation failed");
         rotation.rollover_at = now_secs() - 5.0;
         rotation.reanchor(now_secs());
         // 重锚必须严格落在未来，否则下一批会立刻再次触发轮转.
-        assert!(rotation.rollover_at > now_secs());
+        assert!(rotation.rollover_at() > now_secs());
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn reanchor_uses_file_mtime_when_it_is_ahead_of_now() {
-        let mut rotation = TimeRotation::new("S", 1, None, false, 3, None).unwrap();
+        let mut rotation =
+            TimeRotation::new("S", 1, None, false, 3, None).expect("test operation failed");
         let started = now_secs() + 30.0;
         rotation.reanchor(started);
         // 新文件 mtime 在未来时以它为锚点，避免把计划拉回当前秒.
-        assert!(rotation.rollover_at >= started);
+        assert!(rotation.rollover_at() >= started);
     }
 
+    #[cfg(not(miri))]
     #[test]
-    fn midnight_archive_uses_previous_local_day() {
-        use chrono::Local;
-        let today = Local::now().date_naive();
-        let midnight = today.and_hms_opt(0, 0, 0).unwrap();
-        let started_at = Local
-            .from_local_datetime(&midnight)
-            .single()
-            .unwrap()
-            .timestamp() as f64;
-        let rotation = TimeRotation::new("MIDNIGHT", 1, None, false, 7, Some(started_at)).unwrap();
+    fn midnight_archive_uses_current_local_day_at_exact_boundary() {
+        let today = Timestamp::now()
+            .to_zoned_datetime(TimeZone::system())
+            .date();
+        let started_at =
+            naive_to_timestamp_with_zone(today.to_datetime(Time::midnight()), &TimeZone::system())
+                .expect("test operation failed");
+        let rotation = TimeRotation::new("MIDNIGHT", 1, None, false, 7, Some(started_at))
+            .expect("test operation failed");
         let steps = rotation.archive_steps(Path::new("app.log"));
-        let expected = (today - Days::new(1)).format("%Y-%m-%d").to_string();
+        let expected = today.to_string();
         assert_eq!(
             steps[0].1,
             std::path::PathBuf::from(format!("app.log.{expected}"))
@@ -1108,10 +1311,77 @@ mod tests {
     }
 
     #[test]
+    fn local_timestamp_parsing_preserves_dst_gap_and_fold_semantics() {
+        use jiff::civil::date;
+
+        let timezone =
+            TimeZone::posix("EST5EDT,M3.2.0/2,M11.1.0/2").expect("test operation failed");
+        let gap = date(2024, 3, 10).at(2, 30, 0, 0);
+        assert_eq!(naive_to_timestamp_with_zone(gap, &timezone), None);
+
+        let fold = date(2024, 11, 3).at(1, 30, 0, 0);
+        assert_eq!(
+            naive_to_timestamp_with_zone(fold, &timezone),
+            Some(1_730_611_800.0)
+        );
+    }
+
+    #[test]
+    fn midnight_schedule_handles_spring_fall_gap_and_exact_boundary() {
+        let timezone =
+            TimeZone::posix("EST5EDT,M3.2.0/2,M11.1.0/2").expect("test operation failed");
+        let rotation = TimeRotation::new("MIDNIGHT", 1, None, false, 7, Some(1.0))
+            .expect("test operation failed");
+
+        // 春季午夜发生在跳时之前，仍是 EST（05:00Z）.
+        assert_eq!(
+            rotation.compute_rollover_with_zone(1_710_003_600.0, &timezone),
+            1_710_046_800.0
+        );
+        // 春季跳时后的 03:30 必须按 EDT 解析为 07:30Z，不能按固定秒数多加一小时.
+        let after_gap = TimeRotation::new("MIDNIGHT", 1, Some((3, 30, 0)), false, 7, Some(1.0))
+            .expect("test operation failed");
+        assert_eq!(
+            after_gap.compute_rollover_with_zone(1_710_003_600.0, &timezone),
+            1_710_055_800.0
+        );
+        // 秋季：周日当地 00:00 仍在回拨前，按 EDT 解析为 04:00Z.
+        assert_eq!(
+            rotation.compute_rollover_with_zone(1_730_563_200.0, &timezone),
+            1_730_606_400.0
+        );
+        // 正好等于边界时取下一个周期，而不是生成空归档.
+        assert_eq!(
+            rotation.compute_rollover_with_zone(1_710_046_800.0, &timezone),
+            1_710_129_600.0
+        );
+
+        let gap = TimeRotation::new("MIDNIGHT", 1, Some((2, 30, 0)), false, 7, Some(1.0))
+            .expect("test operation failed");
+        // 不存在的 02:30 映射到兼容的 03:30（07:30Z）.
+        assert_eq!(
+            gap.compute_rollover_with_zone(1_710_003_600.0, &timezone),
+            1_710_055_800.0
+        );
+    }
+
+    #[test]
+    fn advance_handles_huge_timestamps_without_spinning() {
+        let mut rotation =
+            TimeRotation::new("S", 1, None, true, 3, Some(1.0)).expect("test operation failed");
+        rotation.advance(f64::MAX);
+        assert_eq!(rotation.rollover_at, f64::MAX);
+
+        let started = 1.0e300;
+        assert!(TimeRotation::new("S", 1, None, true, 3, Some(started)).is_err());
+    }
+
+    #[test]
     fn composite_size_trigger_does_not_postpone_time_rotation() {
         let now = 1_700_000_000.0_f64;
-        let time = TimeRotation::new("D", 1, None, true, 7, Some(now)).unwrap();
-        let planned = time.rollover_at;
+        let time =
+            TimeRotation::new("D", 1, None, true, 7, Some(now)).expect("test operation failed");
+        let planned = time.rollover_at();
         let mut rotation = Rotation::Composite {
             time: Some(time),
             size: Some(SizeRotation {
@@ -1124,7 +1394,7 @@ mod tests {
         match &rotation {
             Rotation::Composite {
                 time: Some(time), ..
-            } => assert_eq!(time.rollover_at, planned),
+            } => assert_eq!(time.rollover_at(), planned),
             _ => unreachable!(),
         }
     }

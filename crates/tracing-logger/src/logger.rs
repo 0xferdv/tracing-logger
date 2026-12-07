@@ -13,12 +13,15 @@
 //! 字符串策略：孤立代理项（如 `surrogateescape` 解出的文件名）转成
 //! `\udxxx` 文本，不替换成 U+FFFD，避免日志内容不可逆损坏.
 
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pyo3::exceptions::{PyKeyError, PyTypeError};
+use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple,
+};
 
 use crate::format::{self, CallerInfo, CompiledFormat};
 use crate::py_runtime::{
@@ -116,7 +119,15 @@ fn validate_extra(extra: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
     };
     for (key, _) in extra.iter() {
         let key = match key.cast::<pyo3::types::PyString>() {
-            Ok(text) => crate::format::string_to_rust(text)?,
+            Ok(text) => match text.to_str() {
+                // 普通键直接借用，避免 JSON 路径在预算检查前复制巨型键.
+                Ok(text) => text,
+                Err(_) => {
+                    // 保留字全是 ASCII；含孤立代理项的键不可能命中保留字，
+                    // 无需为了校验先分配 backslashreplace 文本.
+                    continue;
+                }
+            },
             Err(_) => {
                 return Err(PyTypeError::new_err(format!(
                     "extra keys must be strings, got {}",
@@ -124,7 +135,7 @@ fn validate_extra(extra: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
                 )));
             }
         };
-        if RESERVED_EXTRA_KEYS.contains(&key.as_str()) {
+        if RESERVED_EXTRA_KEYS.contains(&key) {
             // 与标准库一致：extra 不能覆盖 LogRecord 字段/输出字段；
             // 标准库用 KeyError，迁移代码常按该类型兜底.
             return Err(PyKeyError::new_err(format!(
@@ -169,7 +180,8 @@ pub(crate) fn build_filter_log_record<'py>(
         .call((), Some(&kwargs))?;
     if let Some(extra) = extra {
         for (key, value) in extra.iter() {
-            let key: String = key.extract()?;
+            let key = key.cast::<pyo3::types::PyString>()?;
+            let key = crate::format::string_to_rust(key)?;
             record.setattr(key, value)?;
         }
     }
@@ -308,6 +320,23 @@ pub(crate) fn estimate_filter_bytes(
         .saturating_add(if has_exc { 512 } else { 0 })
 }
 
+/// 把过滤器最终生效的 args 保存成 handler 重渲染可用的 tuple.
+///
+/// 参数：`py` 是解释器；`args` 是原始 tuple 或过滤器写入的 Mapping/标量.
+/// 返回：原始 tuple 原样保留；非 tuple 真值包成单元素 tuple，假值用空 tuple.
+/// 原因：`FilterSource` 保持原有 tuple 存储以缩小改动面；`format_message` 对单元素
+/// Mapping 会按标准库语义解包，空 Mapping 则保持原文.
+fn filter_source_args(py: Python<'_>, args: &Bound<'_, PyAny>) -> PyResult<Py<PyTuple>> {
+    if let Ok(tuple) = args.cast::<PyTuple>() {
+        return Ok(tuple.clone().unbind());
+    }
+    if args.is_truthy()? {
+        Ok(PyTuple::new(py, [args.clone()])?.unbind())
+    } else {
+        Ok(PyTuple::empty(py).unbind())
+    }
+}
+
 /// Python 侧 `Logger` 门面.
 ///
 /// 只持有不可变配置和运行时句柄；
@@ -438,13 +467,17 @@ impl Logger {
         py: Python<'_>,
         level_no: i32,
         msg: &Bound<'_, PyAny>,
-        args: &Bound<'_, PyTuple>,
+        args: &Bound<'_, PyAny>,
         exc_info: Option<Py<PyAny>>,
         caller: CallerInfo,
         extra: Option<&Bound<'_, PyDict>>,
         stack_info: Option<String>,
     ) -> PyResult<Record> {
-        let message = format::format_message(py, msg, args)?;
+        let message = if self.json {
+            format::format_message_bounded(py, msg, args, format::MAX_SANITIZED_BYTES)?
+        } else {
+            format::format_message(py, msg, args)?
+        };
         // 时间戳在调用线程采样一次；JSON 与 handler 过滤器重渲染共用它，
         // 保证同步、异步和不同 handler 的日志时间一致.
         let created_ns = format::now_ns();
@@ -467,7 +500,7 @@ impl Logger {
                         levelno: level_no,
                         logger_name: self.name.clone(),
                         msg: msg.clone().unbind(),
-                        args: args.clone().unbind(),
+                        args: filter_source_args(py, args)?,
                         exc_info: exc_info.as_ref().map(|exc| exc.clone_ref(py)),
                         stack_info: stack_info.clone(),
                         extra: filter_extra.as_ref().map(|dict| dict.clone_ref(py)),
@@ -615,11 +648,7 @@ impl Logger {
             // exc_info/stack_info/extra 同样回写，保证模板与 JSON 反映过滤结果.
             let filtered_level = log_record.getattr("levelno")?.extract::<i32>()?;
             let filtered_msg = log_record.getattr("msg")?;
-            let filtered_args_value = log_record.getattr("args")?;
-            let filtered_args = match filtered_args_value.cast_into::<PyTuple>() {
-                Ok(tuple) => tuple,
-                Err(_) => args.clone(),
-            };
+            let filtered_args = log_record.getattr("args")?;
             let exc_value = log_record.getattr("exc_info")?;
             exc = format::normalize_exc_info(py, Some(&exc_value))?;
             let stack_value = log_record.getattr("stack_info")?;
@@ -634,7 +663,7 @@ impl Logger {
         } else {
             None
         };
-        let (msg, args): (&Bound<'_, PyAny>, &Bound<'_, PyTuple>) = match &filtered_pair {
+        let (msg, args): (&Bound<'_, PyAny>, &Bound<'_, PyAny>) = match &filtered_pair {
             Some((filtered_msg, filtered_args)) => (filtered_msg, filtered_args),
             None => (msg, args),
         };
@@ -743,11 +772,7 @@ impl Logger {
             }
             let filtered_level = log_record.getattr("levelno")?.extract::<i32>()?;
             let filtered_msg = log_record.getattr("msg")?;
-            let filtered_args_value = log_record.getattr("args")?;
-            let filtered_args = match filtered_args_value.cast_into::<PyTuple>() {
-                Ok(tuple) => tuple,
-                Err(_) => args.clone(),
-            };
+            let filtered_args = log_record.getattr("args")?;
             let exc_value = log_record.getattr("exc_info")?;
             exc = format::normalize_exc_info(py, Some(&exc_value))?;
             let stack_value = log_record.getattr("stack_info")?;
@@ -765,7 +790,7 @@ impl Logger {
         let extra = filtered_extra.map(|dict| dict.unbind()).or(extra);
         let (pending_msg, pending_args) = match filtered_pair {
             Some((filtered_msg, filtered_args)) => (filtered_msg.unbind(), filtered_args.unbind()),
-            None => (msg.clone().unbind(), args.clone().unbind()),
+            None => (msg.clone().unbind(), args.clone().into_any().unbind()),
         };
         let pending = PendingRecord {
             runtime: Arc::clone(&self.runtime),
@@ -823,12 +848,796 @@ impl Logger {
     }
 }
 
+/// 把纳秒时间戳渲染为带本地偏移的 RFC 3339 毫秒文本.
+///
+/// 参数：`created_ns` 是自 epoch 起的纳秒数.
+/// 返回：固定三位毫秒的 RFC 3339 文本；零偏移使用 `Z`.
+/// 原因：JSON 时间字段必须保持旧版 `chrono` 输出格式，不能直接使用 `jiff`
+/// 默认 Display 中的 IANA 时区注解.
+fn format_json_timestamp(created_ns: u128) -> String {
+    use std::fmt::Write as _;
+
+    let seconds = i64::try_from(created_ns / 1_000_000_000)
+        .unwrap_or_else(|_| jiff::Timestamp::now().as_second());
+    let nanos = i32::try_from(created_ns % 1_000_000_000).unwrap_or(0);
+    let timestamp = jiff::Timestamp::new(seconds, nanos).unwrap_or_else(|_| jiff::Timestamp::now());
+    let zoned = timestamp.to_zoned_datetime(jiff::tz::TimeZone::system());
+    let mut out = zoned.strftime("%Y-%m-%dT%H:%M:%S").to_string();
+    let _ = write!(out, ".{:03}", zoned.millisecond());
+    let offset = zoned.offset().seconds();
+    if offset == 0 {
+        out.push('Z');
+    } else {
+        let sign = if offset < 0 { '-' } else { '+' };
+        let absolute = offset.unsigned_abs();
+        let _ = write!(
+            out,
+            "{sign}{:02}:{:02}",
+            absolute / 3600,
+            (absolute % 3600) / 60
+        );
+    }
+    out
+}
+
+/// JSON 值序列化失败的原因.
+#[derive(Debug)]
+enum JsonFailure {
+    /// 当前类型不能按 JSON 编码，调用方应退回字符串语义.
+    Unsupported,
+    /// 容器直接或间接引用自身；不能退回 repr，否则会隐藏循环引用.
+    Circular,
+    /// 继续写入会超过单条输出预算.
+    Budget,
+}
+
+impl From<JsonFailure> for PyErr {
+    fn from(failure: JsonFailure) -> Self {
+        match failure {
+            JsonFailure::Unsupported => PyValueError::new_err("value is not JSON serializable"),
+            JsonFailure::Circular => PyValueError::new_err("circular reference detected"),
+            JsonFailure::Budget => format::output_limit_error(),
+        }
+    }
+}
+
+/// 单个 dict 的唯一成员上限；同时限制线性索引与哈希表的条目数和元数据峰值.
+const MAX_JSON_DICT_MEMBERS: usize = 65_536;
+
+/// 已写入 dict 成员的位置；范围含前导逗号，替换时无需重排其他成员.
+#[derive(Clone, Copy)]
+struct JsonMember {
+    /// 成员在输出中的起始偏移.
+    start: usize,
+    /// 成员在输出中的结束偏移（不含）.
+    end: usize,
+}
+
+/// 单条 JSON 输出的有界写入器.
+///
+/// 所有文本都先核对剩余预算再追加；`out.len()` 因此始终不超过
+/// [`format::MAX_SANITIZED_BYTES`]. 嵌套容器另有深度与环检测，避免递归栈溢出.
+struct JsonWriter<'a> {
+    out: &'a mut String,
+    /// 本次写入器的字节预算；主写入器为单条记录上限，fallback 临时写入器为剩余额度.
+    budget: usize,
+}
+
+impl<'a> JsonWriter<'a> {
+    /// 当前剩余可写字节数.
+    fn remaining(&self) -> usize {
+        self.budget.saturating_sub(self.out.len())
+    }
+
+    /// 追加已有文本；超限时不写入.
+    fn push_text(&mut self, text: &str) -> Result<(), JsonFailure> {
+        if text.len() > self.remaining() {
+            return Err(JsonFailure::Budget);
+        }
+        self.out.push_str(text);
+        Ok(())
+    }
+
+    /// 追加一个 Unicode 字符；超限时不写入.
+    fn push_char(&mut self, ch: char) -> Result<(), JsonFailure> {
+        let mut encoded = [0u8; 4];
+        self.push_text(ch.encode_utf8(&mut encoded))
+    }
+
+    /// 追加 JSON 字符串，包括首尾引号.
+    fn push_json_string(&mut self, text: &str) -> Result<(), JsonFailure> {
+        if text.len().saturating_add(2) > self.remaining() {
+            return Err(JsonFailure::Budget);
+        }
+        self.push_text("\"")?;
+        for ch in text.chars() {
+            self.push_json_char(ch)?;
+        }
+        self.push_text("\"")
+    }
+
+    /// 追加 Python 字符串的 JSON 转义内容，不包含引号.
+    fn push_py_string_contents(
+        &mut self,
+        py: Python<'_>,
+        text: &Bound<'_, PyString>,
+    ) -> Result<(), JsonFailure> {
+        if let Ok(text) = text.to_str() {
+            if text.len().saturating_add(2) > self.remaining() {
+                return Err(JsonFailure::Budget);
+            }
+            for ch in text.chars() {
+                self.push_json_char(ch)?;
+            }
+            return Ok(());
+        }
+
+        // 含孤立代理项时 to_str 会失败；逐字符读取避免 backslashreplace 先分配
+        // 最多六倍于原字符串的临时字节缓冲.
+        let len = text.len().map_err(|_| JsonFailure::Unsupported)?;
+        if len > self.remaining() {
+            return Err(JsonFailure::Budget);
+        }
+        for index in 0..len {
+            let index =
+                pyo3::ffi::Py_ssize_t::try_from(index).map_err(|_| JsonFailure::Unsupported)?;
+            // SAFETY：text 是当前 GIL 下存活的 PyString，index 来自其自身长度且已成功窄化；
+            // PyUnicode_ReadChar 只读取一个码点并返回 borrowed 值.
+            let code = unsafe { pyo3::ffi::PyUnicode_ReadChar(text.as_ptr(), index) };
+            if code == u32::MAX {
+                let _ = PyErr::fetch(py);
+                return Err(JsonFailure::Unsupported);
+            }
+            match char::from_u32(code) {
+                Some(ch) => {
+                    self.push_json_char(ch)?;
+                }
+                None if (0xd800..=0xdfff).contains(&code) => self.push_unicode_escape(code)?,
+                None => return Err(JsonFailure::Unsupported),
+            }
+        }
+        Ok(())
+    }
+
+    /// 追加 Python 字符串的 JSON 表示，包括引号.
+    fn push_py_string(
+        &mut self,
+        py: Python<'_>,
+        text: &Bound<'_, PyString>,
+    ) -> Result<(), JsonFailure> {
+        self.push_text("\"")?;
+        self.push_py_string_contents(py, text)?;
+        self.push_text("\"")
+    }
+
+    /// 追加经 backslashreplace 转换后的 Python 字符串 JSON 表示.
+    ///
+    /// extra 键与自定义对象 fallback 都先按 `string_to_rust` 语义把孤立代理项
+    /// 变成字面量 `\ud800`，再按 JSON 转义；解析后因此保留字面量而不是代理项.
+    fn push_py_string_backslashreplace(
+        &mut self,
+        py: Python<'_>,
+        text: &Bound<'_, PyString>,
+    ) -> Result<(), JsonFailure> {
+        self.push_text("\"")?;
+        if text.to_str().is_ok() {
+            self.push_py_string_contents(py, text)?;
+        } else {
+            let len = text.len().map_err(|_| JsonFailure::Unsupported)?;
+            if len > self.remaining() {
+                return Err(JsonFailure::Budget);
+            }
+            for index in 0..len {
+                let index =
+                    pyo3::ffi::Py_ssize_t::try_from(index).map_err(|_| JsonFailure::Unsupported)?;
+                // SAFETY：text 是当前 GIL 下存活的 PyString，index 来自其自身长度且已窄化.
+                let code = unsafe { pyo3::ffi::PyUnicode_ReadChar(text.as_ptr(), index) };
+                if code == u32::MAX {
+                    let _ = PyErr::fetch(py);
+                    return Err(JsonFailure::Unsupported);
+                }
+                if (0xd800..=0xdfff).contains(&code) {
+                    self.push_text("\\\\u")?;
+                    if self.remaining() < 4 {
+                        return Err(JsonFailure::Budget);
+                    }
+                    let _ = write!(self.out, "{code:04x}");
+                } else {
+                    let ch = char::from_u32(code).ok_or(JsonFailure::Unsupported)?;
+                    self.push_json_char(ch)?;
+                }
+            }
+        }
+        self.push_text("\"")
+    }
+
+    /// 追加一个 JSON 字符；非 ASCII 字符保留 UTF-8，控制字符使用短转义.
+    fn push_json_char(&mut self, ch: char) -> Result<(), JsonFailure> {
+        match ch {
+            '"' => self.push_text("\\\""),
+            '\\' => self.push_text("\\\\"),
+            '\n' => self.push_text("\\n"),
+            '\r' => self.push_text("\\r"),
+            '\t' => self.push_text("\\t"),
+            '\u{08}' => self.push_text("\\b"),
+            '\u{0c}' => self.push_text("\\f"),
+            other if other.is_control() || (0xd800..=0xdfff).contains(&(other as u32)) => {
+                self.push_unicode_escape(other as u32)
+            }
+            other => self.push_char(other),
+        }
+    }
+
+    /// 追加固定六字节的 `\uXXXX` 转义.
+    fn push_unicode_escape(&mut self, code: u32) -> Result<(), JsonFailure> {
+        if self.remaining() < 6 {
+            return Err(JsonFailure::Budget);
+        }
+        let _ = write!(self.out, "\\u{code:04x}");
+        Ok(())
+    }
+
+    /// 追加 Python repr 的字符串形式，用于 JSON 失败后的容器字符串兜底.
+    fn push_py_repr_string(
+        &mut self,
+        py: Python<'_>,
+        text: &Bound<'_, PyString>,
+    ) -> Result<(), JsonFailure> {
+        let quote = match text.to_str() {
+            Ok(text) if text.contains('\'') && !text.contains('"') => '"',
+            _ => '\'',
+        };
+        self.push_char(quote)?;
+        if let Ok(text) = text.to_str() {
+            if text.len().saturating_add(2) > self.remaining() {
+                return Err(JsonFailure::Budget);
+            }
+            for ch in text.chars() {
+                self.push_repr_char(ch, quote)?;
+            }
+        } else {
+            let len = text.len().map_err(|_| JsonFailure::Unsupported)?;
+            if len > self.remaining() {
+                return Err(JsonFailure::Budget);
+            }
+            for index in 0..len {
+                let index =
+                    pyo3::ffi::Py_ssize_t::try_from(index).map_err(|_| JsonFailure::Unsupported)?;
+                // SAFETY：与 push_py_string_contents 相同，index 来自 text 自身长度且已窄化.
+                let code = unsafe { pyo3::ffi::PyUnicode_ReadChar(text.as_ptr(), index) };
+                if code == u32::MAX {
+                    let _ = PyErr::fetch(py);
+                    return Err(JsonFailure::Unsupported);
+                }
+                if (0xd800..=0xdfff).contains(&code) {
+                    self.push_unicode_escape(code)?;
+                } else {
+                    let ch = char::from_u32(code).ok_or(JsonFailure::Unsupported)?;
+                    self.push_repr_char(ch, quote)?;
+                }
+            }
+        }
+        self.push_char(quote)
+    }
+
+    /// 追加 Python repr 中的一个字符.
+    fn push_repr_char(&mut self, ch: char, quote: char) -> Result<(), JsonFailure> {
+        match ch {
+            '\\' => self.push_text("\\\\"),
+            '\n' => self.push_text("\\n"),
+            '\r' => self.push_text("\\r"),
+            '\t' => self.push_text("\\t"),
+            ch if ch == quote => {
+                self.push_char('\\')?;
+                self.push_char(ch)
+            }
+            ch if ch.is_control() || (0xd800..=0xdfff).contains(&(ch as u32)) => {
+                let code = ch as u32;
+                if code <= 0xff {
+                    if self.remaining() < 4 {
+                        return Err(JsonFailure::Budget);
+                    }
+                    let _ = write!(self.out, "\\x{code:02x}");
+                    Ok(())
+                } else if code <= 0xffff {
+                    if self.remaining() < 6 {
+                        return Err(JsonFailure::Budget);
+                    }
+                    let _ = write!(self.out, "\\u{code:04x}");
+                    Ok(())
+                } else if self.remaining() < 10 {
+                    Err(JsonFailure::Budget)
+                } else {
+                    let _ = write!(self.out, "\\U{code:08x}");
+                    Ok(())
+                }
+            }
+            other => self.push_char(other),
+        }
+    }
+
+    /// 追加 repr() 产生的原始文本；repr 通常很小，但仍复核预算.
+    fn push_raw_repr(
+        &mut self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+    ) -> Result<(), JsonFailure> {
+        let text = value.repr().map_err(|_| JsonFailure::Unsupported)?;
+        let text = text
+            .cast::<PyString>()
+            .map_err(|_| JsonFailure::Unsupported)?;
+        match text.to_str() {
+            Ok(text) => self.push_text(text),
+            Err(_) => {
+                let _ = py;
+                Err(JsonFailure::Unsupported)
+            }
+        }
+    }
+
+    /// 追加 Python int 的 JSON 数字文本.
+    fn push_json_int(
+        &mut self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+    ) -> Result<(), JsonFailure> {
+        if let Ok(value) = value.extract::<i64>() {
+            return self.push_text(&value.to_string());
+        }
+        if let Ok(value) = value.extract::<u64>() {
+            return self.push_text(&value.to_string());
+        }
+        let int_type = py
+            .import("builtins")
+            .map_err(|_| JsonFailure::Unsupported)?
+            .getattr("int")
+            .map_err(|_| JsonFailure::Unsupported)?;
+        let bits = int_type
+            .call_method1("__bit_length__", (value,))
+            .ok()
+            .and_then(|value| value.extract::<u64>().ok())
+            .ok_or(JsonFailure::Unsupported)?;
+        // 十进制位数小于 bit_length；四倍余量先拒绝明显超预算的大整数，
+        // 避免 int->str 先分配巨型数字串.
+        let max_bits = u64::try_from(self.remaining().saturating_mul(4)).unwrap_or(u64::MAX);
+        if bits > max_bits {
+            return Err(JsonFailure::Budget);
+        }
+        let repr = int_type
+            .call_method1("__repr__", (value,))
+            .map_err(|_| JsonFailure::Unsupported)?;
+        let repr = repr
+            .cast::<PyString>()
+            .map_err(|_| JsonFailure::Unsupported)?;
+        match repr.to_str() {
+            Ok(text) => self.push_text(text),
+            Err(_) => Err(JsonFailure::Unsupported),
+        }
+    }
+
+    /// 追加 Python float 的 JSON 数字文本；NaN/Infinity 由调用方退回字符串.
+    fn push_json_float(&mut self, value: &Bound<'_, PyAny>) -> Result<(), JsonFailure> {
+        let number = value
+            .extract::<f64>()
+            .map_err(|_| JsonFailure::Unsupported)?;
+        if !number.is_finite() {
+            return Err(JsonFailure::Unsupported);
+        }
+        // Rust Debug 对有限 f64 产生最短 round-trip 文本，并保留 `1.0`/`-0.0`；
+        // 不调用子类可能重写的 __repr__，与 json.dumps 的 float 编码一致.
+        self.push_text(&format!("{number:?}"))
+    }
+
+    /// 序列化一个 JSON 值；不支持的类型返回 Unsupported，由上层整值回退为字符串.
+    fn push_json_value(
+        &mut self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        depth: usize,
+        stack: &mut Vec<usize>,
+    ) -> Result<(), JsonFailure> {
+        if depth > 128 {
+            return Err(JsonFailure::Unsupported);
+        }
+        if value.is_none() {
+            return self.push_text("null");
+        }
+        if let Ok(value) = value.cast::<PyBool>() {
+            return self.push_text(
+                if value
+                    .extract::<bool>()
+                    .map_err(|_| JsonFailure::Unsupported)?
+                {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+        }
+        if value.cast::<PyInt>().is_ok() {
+            return self.push_json_int(py, value);
+        }
+        if value.cast::<PyFloat>().is_ok() {
+            return self.push_json_float(value);
+        }
+        if let Ok(text) = value.cast::<PyString>() {
+            return self.push_py_string(py, text);
+        }
+        if let Ok(items) = value.cast::<PyList>() {
+            return self.push_json_sequence(py, items.as_any(), depth, stack);
+        }
+        if let Ok(items) = value.cast::<PyTuple>() {
+            return self.push_json_sequence(py, items.as_any(), depth, stack);
+        }
+        if let Ok(items) = value.cast::<PyDict>() {
+            return self.push_json_dict(py, items, depth, stack);
+        }
+        Err(JsonFailure::Unsupported)
+    }
+
+    /// 序列化 list/tuple；括号与分隔符在写入前逐一计入预算.
+    fn push_json_sequence(
+        &mut self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        depth: usize,
+        stack: &mut Vec<usize>,
+    ) -> Result<(), JsonFailure> {
+        let pointer = value.as_ptr() as usize;
+        if stack.contains(&pointer) {
+            return Err(JsonFailure::Circular);
+        }
+        stack.push(pointer);
+        let result = (|| {
+            self.push_text("[")?;
+            let mut first = true;
+            for item in value.try_iter().map_err(|_| JsonFailure::Unsupported)? {
+                if !first {
+                    self.push_text(",")?;
+                }
+                first = false;
+                self.push_json_value(
+                    py,
+                    &item.map_err(|_| JsonFailure::Unsupported)?,
+                    depth + 1,
+                    stack,
+                )?;
+            }
+            self.push_text("]")
+        })();
+        stack.pop();
+        result
+    }
+
+    /// 序列化 dict；按转换后的 JSON 键保留最后一个值，并维持首次插入顺序.
+    ///
+    /// 键在写入时直接转成 JSON 文本，碰撞查找使用该规范表示；
+    /// 因而 `1`/`"1"`、`None`/`"null"` 等与 `json.dumps` 一致.
+    /// 冲突时只移动单个成员，不为整个嵌套容器复制第二份输出，
+    /// 峰值额外内存受单成员大小与已有键集合约束.
+    /// 唯一成员数封顶 `MAX_JSON_DICT_MEMBERS`，超限按不可序列化回退到有界 repr，
+    /// 避免用输出字节预算间接允许数百万条索引元数据.
+    fn push_json_dict(
+        &mut self,
+        py: Python<'_>,
+        value: &Bound<'_, PyDict>,
+        depth: usize,
+        stack: &mut Vec<usize>,
+    ) -> Result<(), JsonFailure> {
+        let pointer = value.as_ptr() as usize;
+        if stack.contains(&pointer) {
+            return Err(JsonFailure::Circular);
+        }
+        stack.push(pointer);
+        let result = (|| {
+            self.push_text("{")?;
+            let mut members: Vec<JsonMember> = Vec::new();
+            let mut member_index: std::collections::HashMap<std::boxed::Box<str>, usize> =
+                std::collections::HashMap::new();
+            for (key, item) in value {
+                // 先把键单独编码，碰撞时先移除旧成员再写新值；
+                // 否则“旧大值 + 新小值”会短暂超过总预算，尽管最终 last-wins 对象可以容纳.
+                let mut key_text = String::new();
+                {
+                    let mut key_writer = JsonWriter {
+                        out: &mut key_text,
+                        budget: self.budget,
+                    };
+                    key_writer.push_json_key(py, &key)?;
+                }
+                let collision = member_index.get(key_text.as_str()).copied();
+                if collision.is_none() && members.len() >= MAX_JSON_DICT_MEMBERS {
+                    return Err(JsonFailure::Unsupported);
+                }
+                let previous = collision.map(|index| members[index]);
+                if let (Some(index), Some(previous)) = (collision, previous) {
+                    let removed = previous.end - previous.start;
+                    self.out.drain(previous.start..previous.end);
+                    for member in members.iter_mut().skip(index + 1) {
+                        member.start -= removed;
+                        member.end -= removed;
+                    }
+                }
+                let member_start = self.out.len();
+                if !members.is_empty() {
+                    self.push_text(",")?;
+                }
+                self.push_text(&key_text)?;
+                self.push_text(":")?;
+                let mark = self.out.len();
+                match self.push_json_value(py, &item, depth + 1, stack) {
+                    Ok(()) => {}
+                    Err(JsonFailure::Unsupported) => {
+                        self.out.truncate(mark);
+                        self.push_fallback(py, &item)?;
+                    }
+                    Err(failure @ (JsonFailure::Budget | JsonFailure::Circular)) => {
+                        return Err(failure)
+                    }
+                }
+                let member_end = self.out.len();
+                if let (Some(index), Some(previous)) = (collision, previous) {
+                    let mut replacement = self.out[member_start..member_end].to_owned();
+                    if index == 0 && replacement.starts_with(',') {
+                        // 首成员没有前导逗号；替换文本生成时它已不再是首成员.
+                        replacement.remove(0);
+                    }
+                    self.out.drain(member_start..member_end);
+                    self.out.insert_str(previous.start, &replacement);
+                    for member in members.iter_mut().skip(index + 1) {
+                        member.start += replacement.len();
+                        member.end += replacement.len();
+                    }
+                    members[index].start = previous.start;
+                    members[index].end = previous.start + replacement.len();
+                } else {
+                    let index = members.len();
+                    member_index.insert(std::boxed::Box::from(key_text.as_str()), index);
+                    members.push(JsonMember {
+                        start: member_start,
+                        end: member_end,
+                    });
+                }
+            }
+            self.push_text("}")
+        })();
+        stack.pop();
+        result
+    }
+
+    /// 序列化 dict 键；只接受 json.dumps 默认支持的基本类型.
+    fn push_json_key(&mut self, py: Python<'_>, key: &Bound<'_, PyAny>) -> Result<(), JsonFailure> {
+        if let Ok(text) = key.cast::<PyString>() {
+            return self.push_py_string(py, text);
+        }
+        self.push_text("\"")?;
+        if key.is_none() {
+            self.push_text("null")?;
+        } else if let Ok(value) = key.cast::<PyBool>() {
+            self.push_text(
+                if value
+                    .extract::<bool>()
+                    .map_err(|_| JsonFailure::Unsupported)?
+                {
+                    "true"
+                } else {
+                    "false"
+                },
+            )?;
+        } else if key.cast::<PyInt>().is_ok() {
+            self.push_json_int(py, key)?;
+        } else if key.cast::<PyFloat>().is_ok() {
+            self.push_json_float(key)?;
+        } else {
+            return Err(JsonFailure::Unsupported);
+        }
+        self.push_text("\"")
+    }
+
+    /// JSON 不支持当前值时构造有界字符串兜底.
+    ///
+    /// list/tuple/dict/set 直接写 Python repr，避免 str(container) 先复制完整容器；
+    /// 自定义对象仍调用 str()，其结果在写入前复核，保持既有 fallback 语义.
+    fn push_fallback(
+        &mut self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+    ) -> Result<(), JsonFailure> {
+        if value.cast::<PyString>().is_ok()
+            || value.cast::<PyBytes>().is_ok()
+            || value.cast::<PyInt>().is_ok()
+            || value.cast::<PyFloat>().is_ok()
+            || value.is_none()
+            || value.cast::<PyBool>().is_ok()
+        {
+            let text = value.str().map_err(|_| JsonFailure::Unsupported)?;
+            let text = text
+                .cast::<PyString>()
+                .map_err(|_| JsonFailure::Unsupported)?;
+            return self.push_py_string_backslashreplace(py, text);
+        }
+        if value.cast::<PyList>().is_ok()
+            || value.cast::<PyTuple>().is_ok()
+            || value.cast::<PyDict>().is_ok()
+            || value.cast::<PySet>().is_ok()
+            || value.cast::<PyFrozenSet>().is_ok()
+        {
+            let mut repr = String::with_capacity(self.remaining().min(4096));
+            let repr_result = {
+                let mut repr_writer = JsonWriter {
+                    out: &mut repr,
+                    budget: self.remaining(),
+                };
+                repr_writer.push_py_repr(py, value, 0, &mut Vec::new())
+            };
+            match repr_result {
+                Ok(()) => return self.push_json_string(&repr),
+                Err(JsonFailure::Budget) => return Err(JsonFailure::Budget),
+                Err(JsonFailure::Circular) => return Err(JsonFailure::Circular),
+                Err(JsonFailure::Unsupported) => {
+                    return self.push_json_string("<unserializable>");
+                }
+            }
+        }
+        match value.str() {
+            Ok(text) => match text.cast::<PyString>() {
+                Ok(text) => self.push_py_string_backslashreplace(py, text),
+                Err(_) => self.push_json_string("<unserializable>"),
+            },
+            Err(_) => self.push_json_string("<unserializable>"),
+        }
+    }
+
+    /// 有界写 Python repr，用于容器 fallback 与环占位.
+    fn push_py_repr(
+        &mut self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        depth: usize,
+        stack: &mut Vec<usize>,
+    ) -> Result<(), JsonFailure> {
+        if depth > 64 {
+            return Err(JsonFailure::Unsupported);
+        }
+        if value.is_none() {
+            return self.push_text("None");
+        }
+        if let Ok(value) = value.cast::<PyBool>() {
+            return self.push_text(
+                if value
+                    .extract::<bool>()
+                    .map_err(|_| JsonFailure::Unsupported)?
+                {
+                    "True"
+                } else {
+                    "False"
+                },
+            );
+        }
+        if value.cast::<PyInt>().is_ok() {
+            return self.push_json_int(py, value);
+        }
+        if value.cast::<PyFloat>().is_ok() {
+            return self.push_raw_repr(py, value);
+        }
+        if let Ok(text) = value.cast::<PyString>() {
+            return self.push_py_repr_string(py, text);
+        }
+        if let Ok(bytes) = value.cast::<PyBytes>() {
+            if bytes.len().map_err(|_| JsonFailure::Unsupported)? > self.remaining() / 4 {
+                return Err(JsonFailure::Budget);
+            }
+            return self.push_raw_repr(py, bytes.as_any());
+        }
+        if let Ok(items) = value.cast::<PyList>() {
+            return self.push_py_repr_sequence(py, items.as_any(), "[", "]", depth, stack);
+        }
+        if let Ok(items) = value.cast::<PyTuple>() {
+            return self.push_py_repr_sequence(py, items.as_any(), "(", ")", depth, stack);
+        }
+        if let Ok(items) = value.cast::<PyDict>() {
+            let pointer = items.as_ptr() as usize;
+            if stack.contains(&pointer) {
+                return self.push_text("{...}");
+            }
+            stack.push(pointer);
+            let result = (|| {
+                self.push_text("{")?;
+                let mut first = true;
+                for (key, item) in items {
+                    if !first {
+                        self.push_text(", ")?;
+                    }
+                    first = false;
+                    self.push_py_repr(py, &key, depth + 1, stack)?;
+                    self.push_text(": ")?;
+                    self.push_py_repr(py, &item, depth + 1, stack)?;
+                }
+                self.push_text("}")
+            })();
+            stack.pop();
+            return result;
+        }
+        if value.cast::<PySet>().is_ok() || value.cast::<PyFrozenSet>().is_ok() {
+            let pointer = value.as_ptr() as usize;
+            if stack.contains(&pointer) {
+                return self.push_text("{...}");
+            }
+            stack.push(pointer);
+            let result = (|| {
+                let frozen = value.cast::<PyFrozenSet>().is_ok();
+                self.push_text(if frozen { "frozenset({" } else { "{" })?;
+                let mut first = true;
+                for item in value.try_iter().map_err(|_| JsonFailure::Unsupported)? {
+                    if !first {
+                        self.push_text(", ")?;
+                    }
+                    first = false;
+                    self.push_py_repr(
+                        py,
+                        &item.map_err(|_| JsonFailure::Unsupported)?,
+                        depth + 1,
+                        stack,
+                    )?;
+                }
+                if frozen {
+                    self.push_text("})")
+                } else {
+                    self.push_text("}")
+                }
+            })();
+            stack.pop();
+            return result;
+        }
+        self.push_raw_repr(py, value)
+    }
+
+    /// 有界写 list/tuple 的 repr.
+    fn push_py_repr_sequence(
+        &mut self,
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        open: &str,
+        close: &str,
+        depth: usize,
+        stack: &mut Vec<usize>,
+    ) -> Result<(), JsonFailure> {
+        let pointer = value.as_ptr() as usize;
+        if stack.contains(&pointer) {
+            return self.push_text("[...]");
+        }
+        stack.push(pointer);
+        let result = (|| {
+            self.push_text(open)?;
+            let mut count = 0usize;
+            for item in value.try_iter().map_err(|_| JsonFailure::Unsupported)? {
+                if count > 0 {
+                    self.push_text(", ")?;
+                }
+                count += 1;
+                self.push_py_repr(
+                    py,
+                    &item.map_err(|_| JsonFailure::Unsupported)?,
+                    depth + 1,
+                    stack,
+                )?;
+            }
+            if open == "(" && count == 1 {
+                self.push_text(",")?;
+            }
+            self.push_text(close)
+        })();
+        stack.pop();
+        result
+    }
+}
+
 /// 把一条记录渲染为单行 JSON Lines.
 ///
 /// schema 与常见采集器约定一致：`schema/time/level/logger/pid/thread/message`，
 /// `file/line/module_chain` 可选，异常文本写入 `exception`.
-/// 控制字符由 JSON 转义，
-/// 不会产生物理多行.
+/// 所有动态文本与嵌套 extra 在追加前检查 32 MiB 总预算；超限返回
+/// `PyValueError`，不会先调用 `json.dumps` 分配完整中间字符串.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_json(
     py: Python<'_>,
@@ -841,123 +1650,90 @@ pub(crate) fn render_json(
     include_traceback: bool,
     extra: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<String> {
-    use std::fmt::Write as _;
-
-    /// 把字符串按 JSON 规则转义后追加到 `out`.
-    ///
-    /// 手写而不是走 serde：这里只输出固定字段，序列化到 `Value` 中间树会多一次分配；
-    /// 同时保证 CR/LF/ESC 等控制字符被转义，日志不会变成多行.
-    fn push_json_string(out: &mut String, value: &str) {
-        out.push('"');
-        for ch in value.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                '\u{08}' => out.push_str("\\b"),
-                '\u{0c}' => out.push_str("\\f"),
-                other if other.is_control() => {
-                    let _ = write!(out, "\\u{:04x}", other as u32);
-                }
-                other => out.push(other),
-            }
-        }
-        out.push('"');
+    if message.len().saturating_add(256) > format::MAX_SANITIZED_BYTES {
+        return Err(format::output_limit_error());
     }
-
-    let mut out = String::with_capacity(message.len() + 256);
-    out.push_str("{\"schema\":1,\"time\":");
-    let timestamp = chrono::DateTime::from_timestamp(
-        (created_ns / 1_000_000_000) as i64,
-        (created_ns % 1_000_000_000) as u32,
-    )
-    .map(|timestamp| timestamp.with_timezone(&chrono::Local))
-    .unwrap_or_else(chrono::Local::now);
-    push_json_string(
-        &mut out,
-        &timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    let mut out = String::with_capacity(
+        message
+            .len()
+            .saturating_add(256)
+            .min(format::MAX_SANITIZED_BYTES),
     );
-    out.push_str(",\"level\":");
-    push_json_string(&mut out, format::level_name(py, level_no).as_ref());
-    out.push_str(",\"logger\":");
-    push_json_string(&mut out, logger_name);
-    out.push_str(",\"pid\":");
-    let _ = write!(out, "{}", std::process::id());
-    out.push_str(",\"thread\":");
+    let mut writer = JsonWriter {
+        out: &mut out,
+        budget: format::MAX_SANITIZED_BYTES,
+    };
+    writer.push_text("{\"schema\":1,\"time\":")?;
+    writer.push_json_string(&format_json_timestamp(created_ns))?;
+    writer.push_text(",\"level\":")?;
+    writer.push_json_string(format::level_name(py, level_no).as_ref())?;
+    writer.push_text(",\"logger\":")?;
+    writer.push_json_string(logger_name)?;
+    writer.push_text(",\"pid\":")?;
+    writer.push_text(&std::process::id().to_string())?;
+    writer.push_text(",\"thread\":")?;
     // SAFETY: PyThread_get_thread_ident 只读取当前解释器线程标识，无前置条件.
-    let thread = unsafe { pyo3::ffi::PyThread_get_thread_ident() } as u64;
-    let _ = write!(out, "{thread}");
-    out.push_str(",\"message\":");
-    push_json_string(&mut out, &message);
+    let thread = unsafe { pyo3::ffi::PyThread_get_thread_ident() };
+    let thread = u64::from(thread);
+    writer.push_text(&thread.to_string())?;
+    writer.push_text(",\"message\":")?;
+    writer.push_json_string(&message)?;
     if !caller.filename().is_empty() {
-        out.push_str(",\"file\":");
-        push_json_string(&mut out, caller.filename());
-        out.push_str(",\"line\":");
-        let _ = write!(out, "{}", caller.lineno());
-        out.push_str(",\"module_chain\":");
-        push_json_string(&mut out, caller.module_chain());
+        writer.push_text(",\"file\":")?;
+        writer.push_json_string(caller.filename())?;
+        writer.push_text(",\"line\":")?;
+        writer.push_text(&caller.lineno().to_string())?;
+        writer.push_text(",\"module_chain\":")?;
+        writer.push_json_string(caller.module_chain())?;
     }
     if let Some(exc) = exc_info {
         let bound = exc.bind(py);
         let text = if include_traceback {
-            format::format_exception(py, bound)?
+            format::format_exception_bounded(py, bound, writer.remaining())?
         } else {
-            format::format_exception_only(py, bound)?
+            format::format_exception_only_bounded(py, bound, writer.remaining())?
         };
-        out.push_str(",\"exception\":");
-        push_json_string(&mut out, &text);
-        if let Ok(tuple) = bound.cast::<pyo3::types::PyTuple>() {
+        writer.push_text(",\"exception\":")?;
+        writer.push_json_string(&text)?;
+        if let Ok(tuple) = bound.cast::<PyTuple>() {
             if let Ok(exc_type) = tuple.get_item(0) {
-                if let Ok(type_name) = exc_type
-                    .getattr("__name__")
-                    .and_then(|v| v.extract::<String>())
-                {
-                    out.push_str(",\"exception_type\":");
-                    push_json_string(&mut out, &type_name);
+                if let Ok(type_name) = exc_type.getattr("__name__") {
+                    if let Ok(type_name) = type_name.cast::<PyString>() {
+                        writer.push_text(",\"exception_type\":")?;
+                        writer.push_py_string(py, type_name)?;
+                    }
                 }
             }
             if let Ok(exc_value) = tuple.get_item(1) {
                 if let Ok(message) = exc_value.str() {
-                    let message = format::string_lossy_escaped(&message);
-                    out.push_str(",\"exception_message\":");
-                    push_json_string(&mut out, &message);
+                    if let Ok(message) = message.cast::<PyString>() {
+                        writer.push_text(",\"exception_message\":")?;
+                        writer.push_py_string_backslashreplace(py, message)?;
+                    }
                 }
             }
         }
     }
     if let Some(extra) = extra {
-        // extra 是调用方自己的结构化字段；能 JSON 序列化就保留类型，
-        // 否则退回字符串，避免一条日志因为自定义对象而丢失.
-        // allow_nan=False：NaN/Infinity 不是标准 JSON，采集器可能整行拒收；
-        // 序列化失败时下面的字符串兜底仍会产生合法 JSON.
-        let json = py.import("json")?;
-        let dumps_kwargs = PyDict::new(py);
-        dumps_kwargs.set_item("allow_nan", false)?;
         for (key, value) in extra.iter() {
-            let key: String = key.extract()?;
-            let serialized = json
-                .call_method("dumps", (value.clone(),), Some(&dumps_kwargs))
-                .ok()
-                .and_then(|text| text.extract::<String>().ok());
-            out.push(',');
-            push_json_string(&mut out, &key);
-            out.push(':');
-            match serialized {
-                Some(text) => out.push_str(&text),
-                None => match value.str() {
-                    Ok(text) => {
-                        push_json_string(&mut out, &format::string_lossy_escaped(&text));
-                    }
-                    // 自定义对象的 __str__ 也可能失败；JSON 输出不能因此丢掉整条记录，
-                    // 用固定占位符保留字段名与结构.
-                    Err(_) => push_json_string(&mut out, "<unserializable>"),
-                },
+            let key = key.cast::<PyString>()?;
+            writer.push_text(",")?;
+            writer.push_py_string_backslashreplace(py, key)?;
+            writer.push_text(":")?;
+            let mark = writer.out.len();
+            match writer.push_json_value(py, &value, 0, &mut Vec::new()) {
+                Ok(()) => {}
+                Err(JsonFailure::Unsupported) => {
+                    writer.out.truncate(mark);
+                    writer.push_fallback(py, &value)?;
+                }
+                Err(failure @ (JsonFailure::Budget | JsonFailure::Circular)) => {
+                    return Err(failure.into())
+                }
             }
         }
     }
-    out.push('}');
+    writer.push_text("}")?;
     Ok(out)
 }
 
@@ -1663,6 +2439,77 @@ impl Logger {
         )
     }
 
+    /// 入队一条已经完成格式化的文本.
+    ///
+    /// 参数：`level` 接受级别名或数值；`text` 是最终文本，不再解释其中的 `%` 占位符；
+    /// `extra` 只在 JSON 模式下作为结构化字段输出.
+    /// 返回：真正入队为 `true`；级别过滤、关停或写线程重入时为 `false`.
+    /// 错误：非法级别、非法 `extra` 或 JSON 渲染失败时返回 Python 异常.
+    /// 原因：标准库 handler 已经执行过 formatter，直接复用文本可避免双重格式化.
+    #[pyo3(signature = (level, text, *, extra=None))]
+    fn log_preformatted(
+        &self,
+        py: Python<'_>,
+        level: &Bound<'_, PyAny>,
+        text: String,
+        extra: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<bool> {
+        let mut level_no = crate::resolve_level(py, level)?;
+        if level_no < self.level.load(Ordering::Relaxed) || is_disabled(level_no) {
+            return Ok(false);
+        }
+        if let Err(error) = validate_extra(extra) {
+            self.format_failures.fetch_add(1, Ordering::Relaxed);
+            return Err(error);
+        }
+        let mut text = text;
+        let render_extra = if self.has_filters() {
+            let caller = CallerInfo::capture(py, 1);
+            let msg = PyString::new(py, &text);
+            let args = PyTuple::empty(py);
+            let record = self.build_log_record(
+                py,
+                level_no,
+                msg.as_any(),
+                &args,
+                &caller,
+                None,
+                None,
+                extra,
+            )?;
+            if !self.apply_filters(py, &record)? {
+                return Ok(false);
+            }
+            level_no = record.getattr("levelno")?.extract::<i32>()?;
+            text = record.call_method0("getMessage")?.extract::<String>()?;
+            record_extra(&record, extra)?
+        } else {
+            extra.cloned()
+        };
+        let text = if self.json {
+            match render_json(
+                py,
+                format::now_ns(),
+                &self.name,
+                level_no,
+                text,
+                CallerInfo::default(),
+                None,
+                false,
+                render_extra.as_ref(),
+            ) {
+                Ok(text) => text,
+                Err(error) => {
+                    self.format_failures.fetch_add(1, Ordering::Relaxed);
+                    return Err(error);
+                }
+            }
+        } else {
+            text
+        };
+        Ok(self.runtime.emit(py, Record::plain(level_no, text)))
+    }
+
     /// 异步 DEBUG：返回 awaitable，格式化与入队发生在 await 时.
     #[pyo3(signature = (msg, *args, exc_info=None, log_batch=false, extra=None, stack_info=false, stack_level=1))]
     fn adebug(
@@ -1911,15 +2758,18 @@ impl Logger {
     }
 
     /// 异步 `flush`；
-    /// 通过 `asyncio.to_thread` 执行，避免在事件循环线程上阻塞.
+    /// 使用运行时配置的专用 executor，避免占用 asyncio 默认线程池.
     #[pyo3(signature = (*, timeout=None))]
     fn aflush(slf: PyRef<'_, Self>, py: Python<'_>, timeout: Option<f64>) -> PyResult<Py<PyAny>> {
+        let runtime = Arc::clone(&slf.runtime);
         let this = Self::this_object(slf, py)?;
         let bound = this.bind(py).getattr("flush")?;
-        let to_thread = py.import("asyncio")?.getattr("to_thread")?;
         let kwargs = PyDict::new(py);
         kwargs.set_item("timeout", timeout)?;
-        Ok(to_thread.call((bound,), Some(&kwargs))?.unbind())
+        let partial = py.import("functools")?.getattr("partial")?;
+        let positional = PyTuple::new(py, [bound])?;
+        let pending = partial.call(&positional, Some(&kwargs))?;
+        Self::async_call(py, &runtime, pending)
     }
 
     /// 异步 `add_handler`；
@@ -1931,8 +2781,15 @@ impl Logger {
         handler: Py<PyAny>,
         timeout: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
+        let runtime = Arc::clone(&slf.runtime);
         let this = Self::this_object(slf, py)?;
-        Self::to_thread_with_timeout(py, this.bind(py).getattr("add_handler")?, handler, timeout)
+        Self::to_thread_with_timeout(
+            py,
+            &runtime,
+            this.bind(py).getattr("add_handler")?,
+            handler,
+            timeout,
+        )
     }
 
     /// 异步 `remove_handler`；
@@ -1944,9 +2801,11 @@ impl Logger {
         handler: Py<PyAny>,
         timeout: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
+        let runtime = Arc::clone(&slf.runtime);
         let this = Self::this_object(slf, py)?;
         Self::to_thread_with_timeout(
             py,
+            &runtime,
             this.bind(py).getattr("remove_handler")?,
             handler,
             timeout,
@@ -1962,8 +2821,15 @@ impl Logger {
         sink: Py<PyAny>,
         timeout: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
+        let runtime = Arc::clone(&slf.runtime);
         let this = Self::this_object(slf, py)?;
-        Self::to_thread_with_timeout(py, this.bind(py).getattr("add_sink")?, sink, timeout)
+        Self::to_thread_with_timeout(
+            py,
+            &runtime,
+            this.bind(py).getattr("add_sink")?,
+            sink,
+            timeout,
+        )
     }
 
     /// 异步 `remove_sink`；
@@ -1975,8 +2841,15 @@ impl Logger {
         sink: Py<PyAny>,
         timeout: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
+        let runtime = Arc::clone(&slf.runtime);
         let this = Self::this_object(slf, py)?;
-        Self::to_thread_with_timeout(py, this.bind(py).getattr("remove_sink")?, sink, timeout)
+        Self::to_thread_with_timeout(
+            py,
+            &runtime,
+            this.bind(py).getattr("remove_sink")?,
+            sink,
+            timeout,
+        )
     }
 
     /// `tracing_logger.catch` 的绑定版本，自动把当前 logger 作为 `log` 参数.
@@ -2033,6 +2906,24 @@ impl Logger {
         Ok(slf.into_pyobject(py)?.into_any().unbind())
     }
 
+    /// 在运行时配置的 executor 中执行无参 callable；未配置时退回默认线程池.
+    ///
+    /// 参数：`py` 是解释器；`runtime` 决定异步隔离策略；`pending` 是延迟执行的调用.
+    /// 返回：等待 `pending` 完成的 awaitable.
+    /// 原因：异步控制操作不能占用 asyncio 默认线程池，否则日志风暴会饿死
+    /// `aflush`/`ashutdown` 等同样需要关停屏障的操作.
+    fn async_call(
+        py: Python<'_>,
+        runtime: &Arc<RuntimeHandle>,
+        pending: Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        if let Some(runner) = runtime.async_runner(py) {
+            return runner.call1(py, (pending,));
+        }
+        let to_thread = py.import("asyncio")?.getattr("to_thread")?;
+        Ok(to_thread.call1((pending,))?.unbind())
+    }
+
     /// 在默认线程池执行 `function(argument)`，并透传 `timeout`.
     ///
     /// 参数：`function` 是绑定方法；
@@ -2043,16 +2934,51 @@ impl Logger {
     /// 原因：添加/摘除 handler 需要等 writer 确认，不能阻塞事件循环线程.
     fn to_thread_with_timeout(
         py: Python<'_>,
+        runtime: &Arc<RuntimeHandle>,
         function: Bound<'_, PyAny>,
         argument: Py<PyAny>,
         timeout: Option<f64>,
     ) -> PyResult<Py<PyAny>> {
-        let to_thread = py.import("asyncio")?.getattr("to_thread")?;
         let kwargs = PyDict::new(py);
         kwargs.set_item("timeout", timeout)?;
         let positional = PyTuple::new(py, [function.unbind(), argument])?;
-        Ok(to_thread.call(positional, Some(&kwargs))?.unbind())
+        let partial = py.import("functools")?.getattr("partial")?;
+        let pending = partial.call(&positional, Some(&kwargs))?;
+        Self::async_call(py, runtime, pending)
     }
+}
+
+/// 生成不会复制任意大对象的诊断摘要.
+///
+/// 参数：`value` 是原始消息或参数.
+/// 返回：小标量保留可读 repr，其余只保留类型与长度.
+/// 原因：预算失败时原始消息可能本身超过 32 MiB；诊断若再 repr 一次会制造
+/// 第二份巨型分配并阻塞 stderr.
+fn diagnostic_value(value: &Bound<'_, PyAny>) -> String {
+    if let Ok(text) = value.cast::<PyString>() {
+        return match text.len() {
+            Ok(len) if len <= 4096 => format!("{:?}", format::string_lossy_escaped(text)),
+            Ok(len) => format!("<str {len} chars>"),
+            Err(_) => "<str>".to_string(),
+        };
+    }
+    if let Ok(bytes) = value.cast::<PyBytes>() {
+        return match bytes.len() {
+            Ok(len) => format!("<bytes {len} bytes>"),
+            Err(_) => "<bytes>".to_string(),
+        };
+    }
+    if let Ok(items) = value.cast::<PyTuple>() {
+        let mut summary = Vec::with_capacity(items.len().min(4));
+        for item in items.iter().take(4) {
+            summary.push(diagnostic_value(&item));
+        }
+        if items.len() > 4 {
+            summary.push("...".to_string());
+        }
+        return format!("({})", summary.join(", "));
+    }
+    format!("<{}>", crate::py_runtime::type_name(value))
 }
 
 /// 按 stdlib `handleError` 语义输出格式化失败诊断，不向业务抛异常.
@@ -2061,7 +2987,7 @@ impl Logger {
 /// - `py` 是当前解释器；
 /// - `error` 是渲染异常；
 /// - `logger_name`/`level_no` 是调用点信息；
-/// - `msg`/`args` 是原始模板与参数，尽力以 `repr` 写进诊断.
+/// - `msg`/`args` 是原始模板与参数，只写入有界摘要.
 ///
 /// 原因：`%` 格式化错误（例如 `%d` 收到字符串）在标准库中由 `handleError`
 /// 写到 stderr，不会打断业务线程；日志库也不应因为一条坏记录抛异常.
@@ -2073,16 +2999,10 @@ fn report_format_failure(
     logger_name: &str,
     level_no: i32,
     msg: &Bound<'_, PyAny>,
-    args: &Bound<'_, PyTuple>,
+    args: &Bound<'_, PyAny>,
 ) {
-    let message = msg
-        .repr()
-        .map(|value| value.to_string())
-        .unwrap_or_else(|_| "<unrepr>".to_string());
-    let arguments = args
-        .repr()
-        .map(|value| value.to_string())
-        .unwrap_or_else(|_| "<unrepr>".to_string());
+    let message = diagnostic_value(msg);
+    let arguments = diagnostic_value(args);
     let report = format!(
         "--- Logging error ---\nlogger: {logger_name}\nlevel: {level_no}\nmessage: {message}\narguments: {arguments}\nerror: {error}\n"
     );
@@ -2155,8 +3075,8 @@ pub struct PendingRecord {
     /// 保留到 await 时才格式化，避免在事件循环线程做 `%` 解析.
     msg: Py<PyAny>,
     /// 模板参数；
-    /// 与 `msg` 一同延迟处理.
-    args: Py<PyTuple>,
+    /// 保留过滤器写入的 Mapping，与 `msg` 一同延迟处理.
+    args: Py<PyAny>,
     /// 调用时固定的异常 tuple；
     /// await 时直接渲染，不会捕获 await 位置的异常.
     exc_info: Option<Py<PyAny>>,
@@ -2211,11 +3131,15 @@ impl PendingRecord {
 
     /// `emit_once` 的实际渲染/入队步骤；失败由外层统一计数.
     fn emit_once_inner(&self, py: Python<'_>) -> PyResult<()> {
-        let message = match format::format_message(py, self.msg.bind(py), self.args.bind(py)) {
-            Ok(message) => message,
-            Err(error) => {
-                return Err(error);
-            }
+        let message = if self.json {
+            format::format_message_bounded(
+                py,
+                self.msg.bind(py),
+                self.args.bind(py),
+                format::MAX_SANITIZED_BYTES,
+            )?
+        } else {
+            format::format_message(py, self.msg.bind(py), self.args.bind(py))?
         };
         let created_ns = self.created_ns;
         let filter_context = if self.runtime.has_handler_filters() {
@@ -2224,7 +3148,7 @@ impl PendingRecord {
                     levelno: self.levelno,
                     logger_name: self.logger_name.clone(),
                     msg: self.msg.clone_ref(py),
-                    args: self.args.clone_ref(py),
+                    args: filter_source_args(py, self.args.bind(py))?,
                     exc_info: self.exc_info.as_ref().map(|exc| exc.clone_ref(py)),
                     stack_info: self.stack_info.clone(),
                     extra: self.extra.as_ref().map(|dict| dict.clone_ref(py)),

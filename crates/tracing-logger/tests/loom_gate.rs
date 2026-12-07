@@ -84,6 +84,79 @@ fn close_sends_and_wait(gate: &Gate) {
     panic!("producer never left the send gate");
 }
 
+/// runtime `SinkTable` 的最小退役模型.
+///
+/// 与生产协议一致：生产者先 SeqCst 加计数、再 SeqCst 检查 retired；退役方先
+/// SeqCst 写 retired、再 SeqCst 读计数.loom 的 SeqCst 访问用 fence 补足全序.
+struct TableGate {
+    retired: AtomicBool,
+    producers: AtomicUsize,
+}
+
+/// 对应 `TableProducerGuard`，发送完成后 Release 注销.
+struct TableGuard(Arc<TableGate>);
+
+impl Drop for TableGuard {
+    fn drop(&mut self) {
+        self.0.producers.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// 对应 `SinkTable::register_producer`.
+fn register_table_producer(table: &Arc<TableGate>) -> Option<TableGuard> {
+    table.producers.fetch_add(1, Ordering::AcqRel);
+    fence(Ordering::SeqCst);
+    let retired = table.retired.load(Ordering::Acquire);
+    fence(Ordering::SeqCst);
+    if retired {
+        table.producers.fetch_sub(1, Ordering::Release);
+        None
+    } else {
+        Some(TableGuard(Arc::clone(table)))
+    }
+}
+
+/// 对应 `SinkTable::retire`；观察到零在途后不允许任何旧表发送继续.
+fn retire_table(table: &Arc<TableGate>) {
+    table.retired.store(true, Ordering::Release);
+    fence(Ordering::SeqCst);
+    for _ in 0..4 {
+        if table.producers.load(Ordering::Acquire) == 0 {
+            fence(Ordering::SeqCst);
+            return;
+        }
+        fence(Ordering::SeqCst);
+        loom::thread::yield_now();
+    }
+    panic!("registered producer never left the retired table");
+}
+
+#[test]
+fn retired_sink_table_never_closes_while_a_registered_producer_can_send() {
+    loom::model(|| {
+        let table = Arc::new(TableGate {
+            retired: AtomicBool::new(false),
+            producers: AtomicUsize::new(0),
+        });
+        let producer = {
+            let table = Arc::clone(&table);
+            loom::thread::spawn(move || {
+                if let Some(guard) = register_table_producer(&table) {
+                    loom::thread::yield_now();
+                    drop(guard);
+                }
+            })
+        };
+        let retire = {
+            let table = Arc::clone(&table);
+            loom::thread::spawn(move || retire_table(&table))
+        };
+        producer.join().expect("test operation failed");
+        retire.join().expect("test operation failed");
+        assert!(register_table_producer(&table).is_none());
+    });
+}
+
 #[test]
 fn close_waits_for_entered_senders_and_rejects_late_ones() {
     loom::model(|| {
@@ -129,7 +202,7 @@ fn close_waits_for_entered_senders_and_rejects_late_ones() {
             })
         };
 
-        producer.join().unwrap();
-        writer.join().unwrap();
+        producer.join().expect("test operation failed");
+        writer.join().expect("test operation failed");
     });
 }

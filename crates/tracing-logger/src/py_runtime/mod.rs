@@ -511,6 +511,22 @@ impl HandlerState {
     }
 }
 
+/// 判断动态添加的 sink 是否应走原生 writer 分组.
+///
+/// 必须覆盖裸 `FileSinkCore`/`NullSink` 以及 `FileSink._native` 包装；
+/// 只看 `_native` 属性会把裸核心误判成 Python handler，破坏 isolation.
+fn sink_is_native(sink: &Bound<'_, PyAny>) -> bool {
+    if sink.cast::<crate::py_sink::FileSinkCore>().is_ok()
+        || sink.cast::<crate::py_sink::NullSink>().is_ok()
+    {
+        return true;
+    }
+    match sink.getattr("_native") {
+        Ok(core) => core.cast::<crate::py_sink::FileSinkCore>().is_ok(),
+        Err(_) => false,
+    }
+}
+
 /// 单个 handler 处理一批记录的结果（用于汇总整批的写入、失败与命中状态）.
 #[derive(Clone, Copy, Default)]
 struct HandlerOutcome {
@@ -520,6 +536,19 @@ struct HandlerOutcome {
     failed: bool,
     /// 是否有记录命中该 handler 的级别过滤.
     matched: bool,
+}
+
+/// 读取 Python fallback 批写异常携带的完整记录成功前缀长度.
+///
+/// 参数：`py` 是解释器；`error` 是 sink 抛出的异常.
+/// 返回值：`successful_writes` 属性；缺失或非法时按 0 处理.
+/// 原因：部分成功后若仍把整批写 stderr，会重复已经落盘的记录.
+fn partial_write_count(py: Python<'_>, error: &PyErr) -> usize {
+    error
+        .value(py)
+        .getattr("successful_writes")
+        .and_then(|value| value.extract::<usize>())
+        .unwrap_or(0)
 }
 
 thread_local! {
@@ -537,6 +566,14 @@ thread_local! {
 #[pyfunction]
 pub fn is_writer_thread() -> bool {
     WRITER_RUNTIME.with(|cell| cell.get().is_some())
+}
+
+/// fork 子进程清除继承的 writer 线程身份.
+///
+/// 若 fork 恰好由 writer 线程发起，TLS 会继承父进程的 runtime id；
+/// 不清除会让子进程永远被误判为写线程重入，无法重建 logger 或执行关停.
+pub fn reset_writer_thread_after_fork() {
+    WRITER_RUNTIME.with(|cell| cell.set(None));
 }
 
 /// 运行时 id 分配器；
@@ -1604,6 +1641,12 @@ impl RuntimeInner {
         let _ = Python::try_attach(|py| {
             if let Ok(logging) = py.import("logging") {
                 if let Ok(logger) = logging.call_method1("getLogger", ("tracing_logger",)) {
+                    // 告警可能发生在 sink 打开/写入期间：若继续向 root 传播，
+                    // 宿主装在 root 上的 stdlib bridge 会把这条告警重入本管线；
+                    // worker 未就绪时它会记成 stderr 兜底，让 flush() 永久返回
+                    // False。内部诊断只停在库自己的 logger 上，不进入宿主的
+                    // root handler；没有 handler 时仍由 lastResort 打到 stderr.
+                    let _ = logger.setattr("propagate", false);
                     let _ = logger.call_method1("warning", (message.as_str(),));
                 }
             }
@@ -1642,9 +1685,16 @@ impl RuntimeInner {
                 .unwrap_or(record.levelno);
             let msg = log_record.getattr("msg")?;
             let args_value = log_record.getattr("args")?;
-            let empty_args = PyTuple::empty(py);
-            let args = args_value.cast::<PyTuple>().unwrap_or(&empty_args);
-            let message = crate::format::format_message(py, &msg, args)?;
+            let message = if context.render.json {
+                crate::format::format_message_bounded(
+                    py,
+                    &msg,
+                    &args_value,
+                    crate::format::MAX_SANITIZED_BYTES,
+                )?
+            } else {
+                crate::format::format_message(py, &msg, &args_value)?
+            };
             let exc_value = log_record.getattr("exc_info")?;
             let exc = crate::format::normalize_exc_info(py, Some(&exc_value))?;
             let stack_info = match log_record.getattr("stack_info") {
@@ -1666,7 +1716,7 @@ impl RuntimeInner {
                 crate::logger::render_json(
                     py,
                     context.render.created_ns,
-                    &self.name,
+                    &context.source.logger_name,
                     level_no,
                     message,
                     context.render.caller.clone(),
@@ -1676,7 +1726,7 @@ impl RuntimeInner {
                 )
             } else {
                 let input = crate::format::RenderInput {
-                    logger_name: &self.name,
+                    logger_name: &context.source.logger_name,
                     logger_hash: context.render.logger_hash,
                     levelno: level_no,
                     message,
@@ -1997,8 +2047,14 @@ impl RuntimeInner {
                 }
                 let block = PyString::new(py, &block);
                 if let Err(error) = write_block.call1(py, (level_no, block)) {
+                    let successful = partial_write_count(py, &error).min(texts.len());
                     handler.write_errors.fetch_add(1, Ordering::Relaxed);
                     self.write_failures.fetch_add(1, Ordering::Relaxed);
+                    if successful > 0 {
+                        handler
+                            .writes
+                            .fetch_add(successful as u64, Ordering::Relaxed);
+                    }
                     self.warn(
                         WarnKind::Failure,
                         format!(
@@ -2006,7 +2062,11 @@ impl RuntimeInner {
                             self.name, handler.name
                         ),
                     );
-                    return failed();
+                    return HandlerOutcome {
+                        wrote: successful > 0,
+                        failed: true,
+                        matched: true,
+                    };
                 }
                 handler
                     .writes
@@ -2046,8 +2106,14 @@ impl RuntimeInner {
             }
         };
         if let Err(error) = write_many.call1(py, (list,)) {
+            let successful = partial_write_count(py, &error).min(texts.len());
             handler.write_errors.fetch_add(1, Ordering::Relaxed);
             self.write_failures.fetch_add(1, Ordering::Relaxed);
+            if successful > 0 {
+                handler
+                    .writes
+                    .fetch_add(successful as u64, Ordering::Relaxed);
+            }
             self.warn(
                 WarnKind::Failure,
                 format!(
@@ -2055,7 +2121,11 @@ impl RuntimeInner {
                     self.name, handler.name
                 ),
             );
-            return failed();
+            return HandlerOutcome {
+                wrote: successful > 0,
+                failed: true,
+                matched: true,
+            };
         }
         handler
             .writes
@@ -2352,6 +2422,10 @@ impl RuntimeInner {
         drop(current);
         drop(previous);
         self.active.store(true, Ordering::Release);
+        // 发布后再读一次最新 filters：若 addFilter 发生在 from_py 快照之后、发布之前，
+        // 它当时看不到 handler；若发生在发布之后，正常 refresh 已能命中.state 发布
+        // 后的这次刷新与 Python 侧过滤器锁共同封住两种交错窗口.
+        let _ = self.refresh_handler_filters(py, handler);
         true
     }
 
@@ -3374,11 +3448,7 @@ impl RuntimeHandle {
             // 关停已开始：不能再创建 side 组，否则它会活得比 stop 更久.
             return Ok(false);
         }
-        let native = sink
-            .getattr("_native")
-            .ok()
-            .map(|core| core.cast::<crate::py_sink::FileSinkCore>().is_ok())
-            .unwrap_or(false);
+        let native = sink_is_native(&sink);
         if !self.is_isolated() {
             // isolation 已启用但当前只有一个 writer.
             // 只有 main 组是单一类型、且新 handler
@@ -3620,20 +3690,47 @@ impl RuntimeHandle {
             .sum()
     }
 
+    /// 选择投递账本的代表 lane.
+    ///
+    /// 正常情况各 lane 的 emitted 相同；动态过滤器可能让 main 过滤记录而 filtered
+    /// lane 实际写出，因此先比较 delivered，再比较 emitted，避免把已交付记录误报为
+    /// filtered。跨 lane 各自交付不同子集时仍按代表 lane 统计，不承诺逐记录集合聚合。
+    /// stderr 兜底只记在 main，因此没有 emitted 时也以 main 为准.
+    fn accounting_worker(&self) -> Arc<RuntimeInner> {
+        let workers = self.workers();
+        let mut primary = Arc::clone(&self.main);
+        let mut best = (0u64, 0u64);
+        for worker in workers {
+            let emitted: u64 = worker
+                .emitted_counts()
+                .into_iter()
+                .fold(0u64, |sum, value| sum.saturating_add(value));
+            let candidate = (worker.delivered(), emitted);
+            if candidate > best {
+                best = candidate;
+                primary = worker;
+            }
+        }
+        primary
+    }
+
     pub fn accepted(&self) -> u64 {
-        self.workers().iter().map(|worker| worker.accepted()).sum()
+        self.accounting_worker().accepted()
     }
 
+    /// 至少一个 handler 成功写出的唯一记录数.
     pub fn delivered(&self) -> u64 {
-        self.workers().iter().map(|worker| worker.delivered()).sum()
+        self.accounting_worker().delivered()
     }
 
+    /// 被 handler 过滤器/级别区间排除、且没有触发兜底的唯一记录数.
     pub fn filtered(&self) -> u64 {
-        self.workers().iter().map(|worker| worker.filtered()).sum()
+        self.accounting_worker().filtered()
     }
 
+    /// 连 stderr 兜底都失败的唯一记录数.
     pub fn lost(&self) -> u64 {
-        self.workers().iter().map(|worker| worker.lost()).sum()
+        self.accounting_worker().lost()
     }
 
     pub fn sink_partial_failures(&self) -> u64 {

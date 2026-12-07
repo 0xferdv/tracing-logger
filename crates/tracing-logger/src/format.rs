@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PySet, PyString, PyTuple};
 
 /// DEBUG 数值级别，与 Python `logging.DEBUG` 一致.
 pub const DEBUG: i32 = 10;
@@ -201,6 +201,13 @@ pub struct CompiledFormat {
     cache_id: u64,
 }
 
+/// 单个字段宽度上限，防止模板把单条日志放大到不受控大小.
+const MAX_FIELD_WIDTH: usize = 64 * 1024;
+/// 单个数值精度上限，避免模板驱动超大零填充缓冲.
+const MAX_FIELD_PRECISION: usize = 4096;
+/// 一个模板所有字段补齐量的总上限.
+const MAX_FORMAT_PADDING_BYTES: usize = 1024 * 1024;
+
 /// 模板 id 分配器.
 static NEXT_FORMAT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -213,10 +220,14 @@ impl CompiledFormat {
     /// 未知字段名会登记为 `Extra`，运行时从 `extra=` 取值.
     /// 原因：把解析开销放在 logger 构造期，热路径只做一次线性遍历.
     pub fn compile(fmt: &str) -> Result<Self, String> {
+        if fmt.len() > MAX_SANITIZED_BYTES {
+            return Err(format!("log format exceeds {MAX_SANITIZED_BYTES} bytes"));
+        }
         let mut pieces = Vec::new();
         let mut literal = String::new();
         let mut needs = Needs::default();
         let mut extra_specs: Vec<ExtraSpec> = Vec::new();
+        let mut padding_budget = 0usize;
         let mut iter = fmt.char_indices().peekable();
 
         while let Some((_, ch)) = iter.next() {
@@ -261,14 +272,19 @@ impl CompiledFormat {
                             break;
                         }
                     }
-                    let width =
-                        if width_digits.is_empty() {
-                            None
-                        } else {
-                            Some(width_digits.parse::<usize>().map_err(|_| {
-                                format!("invalid log format width: {width_digits:?}")
-                            })?)
-                        };
+                    let width = if width_digits.is_empty() {
+                        None
+                    } else {
+                        let width = width_digits
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid log format width: {width_digits:?}"))?;
+                        if width > MAX_FIELD_WIDTH {
+                            return Err(format!(
+                                "log format width exceeds {MAX_FIELD_WIDTH}: {width_digits:?}"
+                            ));
+                        }
+                        Some(width)
+                    };
                     let mut precision = None;
                     if let Some(&(_, '.')) = iter.peek() {
                         iter.next();
@@ -281,8 +297,35 @@ impl CompiledFormat {
                                 break;
                             }
                         }
-                        precision = Some(digits.parse::<usize>().unwrap_or(0));
+                        let parsed_precision = if digits.is_empty() {
+                            // Python 的 `%.s` / `%(field).s` 等价于精度 0.
+                            0
+                        } else {
+                            digits
+                                .parse::<usize>()
+                                .map_err(|_| format!("invalid log format precision: {digits:?}"))?
+                        };
+                        if parsed_precision > MAX_FIELD_PRECISION {
+                            return Err(format!(
+                                "log format precision exceeds {MAX_FIELD_PRECISION}: {digits:?}"
+                            ));
+                        }
+                        padding_budget = padding_budget
+                            .checked_add(width.unwrap_or(0).saturating_add(parsed_precision))
+                            .filter(|budget| *budget <= MAX_FORMAT_PADDING_BYTES)
+                            .ok_or_else(|| {
+                                format!(
+                                    "log format padding budget exceeds {MAX_FORMAT_PADDING_BYTES} bytes"
+                                )
+                            })?;
+                        precision = Some(parsed_precision);
                     }
+                    padding_budget = padding_budget
+                        .checked_add(width.unwrap_or(0))
+                        .filter(|budget| *budget <= MAX_FORMAT_PADDING_BYTES)
+                        .ok_or_else(|| {
+                            format!("log format padding budget exceeds {MAX_FORMAT_PADDING_BYTES} bytes")
+                        })?;
                     let Some((_, conv)) = iter.next() else {
                         return Err(format!(
                             "log format is missing a conversion specifier after %({name}): {fmt:?}"
@@ -1188,7 +1231,8 @@ fn format_asctime(py: Python<'_>, date_fmt: &str, created: f64) -> PyResult<Arc<
         let datetime = py.import("datetime")?;
         let value = datetime
             .getattr("datetime")?
-            .call_method1("fromtimestamp", (created,))?;
+            .call_method1("fromtimestamp", (created,))?
+            .call_method0("astimezone")?;
         let text = value.call_method1("strftime", (date_fmt,))?;
         return Ok(Arc::from(py_str(&text)));
     }
@@ -1234,9 +1278,6 @@ thread_local! {
     /// 每线程进程名缓存；fork 后 pid 变化会自然失效，避免每条记录抢全局 Mutex.
     static PROCESS_NAME_TLS: RefCell<Option<(u32, Arc<str>)>> = const { RefCell::new(None) };
 }
-/// 自定义级别名缓存；
-/// 标准级别走静态字符串，不进入这里.
-static LEVEL_NAMES: OnceLock<Mutex<HashMap<i32, String>>> = OnceLock::new();
 /// 进程启动时刻（Unix 纳秒），`relativeCreated` 的基准.
 static START_NS: OnceLock<u128> = OnceLock::new();
 
@@ -1315,18 +1356,38 @@ fn process_name(py: Python<'_>) -> Arc<str> {
     name
 }
 
+/// 标准级别名缓存条目.
+///
+/// `key` 复用 Python int 对象，`name` 保存上次观察到的名字对象.
+/// `logging.addLevelName()` 会原地修改 `_levelToName`，因此必须比较值的对象身份，
+/// 不能只缓存字典指针或字符串内容.
+struct StandardLevelName {
+    level: i32,
+    key: Py<PyInt>,
+    name: Option<Py<PyString>>,
+    /// 当前名字仍等于编译期静态名时可借用；动态修改后为 `None`.
+    static_name: Option<&'static str>,
+}
+
+thread_local! {
+    /// 标准级别的 Python 注册表与名字快照；每线程独立，避免共享缓存锁.
+    static STANDARD_LEVEL_REGISTRY: RefCell<Option<Py<PyDict>>> = const { RefCell::new(None) };
+    /// 五个标准级别的键与当前名字对象；首次使用后不再分配.
+    static STANDARD_LEVEL_NAMES: RefCell<Vec<StandardLevelName>> = const { RefCell::new(Vec::new()) };
+}
+
 /// 返回数值级别对应的级别名.
 ///
 /// 参数：`py` 是解释器句柄；
 /// `level` 是数值级别.
-/// 返回值：标准级别借用静态名，自定义级别才拥有字符串；
-/// 默认模板与 JSON 快速路径因此不再为每个标准级别分配.
+/// 返回值：标准级别直接借用静态字符串，自定义级别才拥有字符串；
+/// 标准级别通过注册表值对象身份检测 `logging.addLevelName()` 的即时修改.
 pub fn level_name(py: Python<'_>, level: i32) -> Cow<'static, str> {
     level_name_cow(py, level)
 }
 
 /// 标准级别直接借用静态字符串（默认模板每条记录都要 levelname，避免一次分配）；
-/// 自定义级别才走 Python logging 查询并拥有 String.
+/// 自定义级别每次查询 Python logging，保证 `logging.addLevelName()` 的运行时修改立即可见.
 fn level_name_cow(py: Python<'_>, level: i32) -> Cow<'static, str> {
     let standard = match level {
         DEBUG => Some("DEBUG"),
@@ -1336,28 +1397,101 @@ fn level_name_cow(py: Python<'_>, level: i32) -> Cow<'static, str> {
         CRITICAL => Some("CRITICAL"),
         _ => None,
     };
-    if let Some(name) = standard {
-        return Cow::Borrowed(name);
-    }
-    let cache = LEVEL_NAMES.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(name) = guard.get(&level) {
-            return Cow::Owned(name.clone());
+    let Some(standard) = standard else {
+        let name = py
+            .import("logging")
+            .and_then(|logging| logging.call_method1("getLevelName", (level,)))
+            .map(|value| py_str(&value))
+            .unwrap_or_else(|_| format!("Level {level}"));
+        return Cow::Owned(name);
+    };
+
+    let registry: Option<Py<PyDict>> = STANDARD_LEVEL_REGISTRY.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|registry| registry.clone_ref(py))
+    });
+    let registry = match registry {
+        Some(registry) => Some(registry),
+        None => {
+            let loaded = py
+                .import("logging")
+                .and_then(|logging| logging.getattr("_levelToName"))
+                .and_then(|value| value.cast_into::<PyDict>().map_err(Into::into))
+                .ok()
+                .map(|value| value.unbind());
+            if let Some(registry) = loaded.as_ref() {
+                STANDARD_LEVEL_REGISTRY.with(|slot| {
+                    *slot.borrow_mut() = Some(registry.clone_ref(py));
+                });
+            }
+            loaded
+        }
+    };
+    let Some(registry) = registry else {
+        return Cow::Borrowed(standard);
+    };
+    let key = STANDARD_LEVEL_NAMES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entry) = cache.iter().find(|entry| entry.level == level) {
+            return entry.key.clone_ref(py);
+        }
+        let key = PyInt::new(py, level).unbind();
+        cache.push(StandardLevelName {
+            level,
+            key: key.clone_ref(py),
+            name: None,
+            static_name: None,
+        });
+        key
+    });
+    let current = registry
+        .bind(py)
+        .get_item(key.bind(py))
+        .ok()
+        .flatten()
+        .and_then(|value| value.cast_into::<PyString>().ok());
+    let unchanged = current.as_ref().is_some_and(|current| {
+        STANDARD_LEVEL_NAMES.with(|cache| {
+            cache.borrow().iter().any(|entry| {
+                entry.level == level
+                    && entry
+                        .name
+                        .as_ref()
+                        .is_some_and(|name| name.as_ptr() == current.as_ptr())
+            })
+        })
+    });
+    if unchanged {
+        let static_name = STANDARD_LEVEL_NAMES.with(|cache| {
+            cache.borrow().iter().find_map(|entry| {
+                (entry.level == level)
+                    .then_some(entry.static_name)
+                    .flatten()
+            })
+        });
+        if let Some(static_name) = static_name {
+            return Cow::Borrowed(static_name);
         }
     }
-    let name = py
-        .import("logging")
-        .and_then(|logging| logging.call_method1("getLevelName", (level,)))
-        .map(|value| py_str(&value))
-        .unwrap_or_else(|_| format!("Level {level}"));
-    if let Ok(mut guard) = cache.lock() {
-        // 自定义 level 理论上可以是任意整数；
-        // 缓存必须有上限，否则长进程会被
-        // 稀疏 level 值撑大.
-        if guard.len() < 256 {
-            guard.insert(level, name.clone());
+    let name = match current {
+        Some(current) => {
+            let static_name = current
+                .to_str()
+                .ok()
+                .filter(|text| *text == standard)
+                .map(|_| standard);
+            STANDARD_LEVEL_NAMES.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if let Some(entry) = cache.iter_mut().find(|entry| entry.level == level) {
+                    entry.name = Some(current.clone().unbind());
+                    entry.static_name = static_name;
+                }
+            });
+            string_lossy_escaped(&current)
         }
-    }
+        None => standard.to_string(),
+    };
     Cow::Owned(name)
 }
 
@@ -1367,7 +1501,7 @@ fn level_name_cow(py: Python<'_>, level: i32) -> Cow<'static, str> {
 /// 没有上限时一条超大 traceback/消息可以
 /// 放大数倍并长期占用队列.
 /// 超过上限时截断并追加可见标记.
-const MAX_SANITIZED_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_SANITIZED_BYTES: usize = 32 * 1024 * 1024;
 /// 超过上限后追加的可见标记，提示该行已被截断.
 const TRUNCATED_MARKER: &[u8] = b"...[truncated]";
 
@@ -1490,6 +1624,40 @@ pub(crate) fn string_to_rust(value: &Bound<'_, PyString>) -> PyResult<String> {
     }
 }
 
+/// 按指定错误处理器把 Python `str` 转成 UTF-8 `String`.
+///
+/// 参数：`value` 是 Python 字符串；`errors` 是 Python codecs 错误处理器名.
+/// 返回：可安全写入 Rust `String` 的文本.
+/// 错误：编码或错误处理器非法时返回 Python 异常.
+/// 原因：原生文件 sink 只支持 UTF-8，但仍须遵守调用方选择的
+/// `strict`/`backslashreplace`/`ignore` 语义，不能硬编码替换策略.
+pub(crate) fn string_to_rust_with_errors(
+    value: &Bound<'_, PyString>,
+    errors: &str,
+) -> PyResult<String> {
+    if errors == "backslashreplace" {
+        return string_to_rust(value);
+    }
+    // SAFETY：value 是存活且独占借用的 PyString，当前线程持有 GIL；
+    // "utf-8" 是静态 NUL 结尾字符串，errors 的 CString 存活到调用返回；
+    // 返回指针由 Bound::from_owned_ptr_or_err 接管，空指针转为 Python 异常.
+    let encoded = unsafe {
+        Bound::from_owned_ptr_or_err(
+            value.py(),
+            pyo3::ffi::PyUnicode_AsEncodedString(
+                value.as_ptr(),
+                c"utf-8".as_ptr(),
+                std::ffi::CString::new(errors)
+                    .map_err(|error| PyValueError::new_err(error.to_string()))?
+                    .as_ptr(),
+            ),
+        )?
+    };
+    let bytes = encoded.cast::<PyBytes>()?;
+    String::from_utf8(bytes.as_bytes().to_vec())
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+}
+
 /// 与 [`string_to_rust`] 相同，但编码失败时退回 U+FFFD 而不是抛异常.
 ///
 /// 用于“日志不能因为一个坏字符再次失败”的路径，例如异常文本/线程名；
@@ -1501,11 +1669,12 @@ pub(crate) fn string_lossy_escaped(value: &Bound<'_, PyString>) -> String {
 /// 在调用线程中延迟执行 `msg % args`，不在 writer 线程格式化.
 ///
 /// 与标准库 `logging` 一致：只有一个 Mapping 参数时先解包再取模，支持
-/// `logger.info("%(key)s", {"key": value})`.
+/// `logger.info("%(key)s", {"key": value})`；过滤器直接把 `record.args`
+/// 改成 Mapping 时也直接使用该 Mapping.
 ///
 /// 参数：`py` 是解释器；
-/// `msg` 是格式字符串
-/// `args` 是位置参数.
+/// `msg` 是格式字符串；
+/// `args` 是位置参数元组或过滤器写入的 Mapping.
 /// 返回值：格式化后的文本.
 /// 错误：`%` 格式化异常原样返回，由 `logger` 计数并按 stdlib `handleError` 语义
 /// 输出诊断，不向业务线程抛出.
@@ -1513,48 +1682,657 @@ pub(crate) fn string_lossy_escaped(value: &Bound<'_, PyString>) -> String {
 pub fn format_message(
     py: Python<'_>,
     msg: &Bound<'_, PyAny>,
-    args: &Bound<'_, PyTuple>,
+    args: &Bound<'_, PyAny>,
 ) -> PyResult<String> {
-    if args.is_empty() {
-        // 无参数时不必调用 `str()`：PyString 直接取 UTF-8，避免每条记录多一次
-        // Python 调用与临时对象；非 str 仍走 `str()`，错误必须向上传播，不能像
-        // 字段格式化那样静默降级.
-        // 只对“精确 str”走 UTF-8 快路径；str 子类可能重写 `__str__`，
-        // 必须仍然调用 Python 的 `str()` 保持 logging 语义.
-        if msg.is_exact_instance_of::<PyString>() {
-            let text = msg.cast::<PyString>()?;
-            return string_to_rust(text);
-        }
-        return string_to_rust(&msg.str()?);
+    format_message_impl(py, msg, args, None)
+}
+
+/// JSON 路径使用的有界消息格式化.
+///
+/// 参数：`py` 是解释器；`msg`/`args` 同 [`format_message`]；
+/// `limit` 是格式化前后共用的字节上限.
+/// 返回：不超过 `limit` 的 UTF-8 文本.
+/// 错误：输入字符串、格式中可证明的超大宽度/精度或最终结果超限时返回
+/// `PyValueError`；Python `%` 异常原样返回.
+/// 原因：先检查可直接读取的 Python 字符串，避免已知巨型输入先复制进 Rust 字符串；
+/// CPython 会在分配结果前按内建宽度/数值精度扩展，因此还须在调用前累计其最小输出；
+/// 其余结果在进入 JSON 渲染前复核.
+pub(crate) fn format_message_bounded(
+    py: Python<'_>,
+    msg: &Bound<'_, PyAny>,
+    args: &Bound<'_, PyAny>,
+    limit: usize,
+) -> PyResult<String> {
+    format_message_impl(py, msg, args, Some(limit))
+}
+
+/// `format_message` 与有界变体的共同实现.
+fn format_message_impl(
+    py: Python<'_>,
+    msg: &Bound<'_, PyAny>,
+    args: &Bound<'_, PyAny>,
+    limit: Option<usize>,
+) -> PyResult<String> {
+    if let Some(limit) = limit {
+        ensure_py_string_fits(msg, limit)?;
     }
+    if let Ok(tuple) = args.cast::<PyTuple>() {
+        if tuple.is_empty() {
+            // 无参数时不必调用 `str()`：PyString 直接取 UTF-8，避免每条记录多一次
+            // Python 调用与临时对象；非 str 仍走 `str()`，错误必须向上传播，不能像
+            // 字段格式化那样静默降级.
+            // 只对“精确 str”走 UTF-8 快路径；str 子类可能重写 `__str__`，
+            // 必须仍然调用 Python 的 `str()` 保持 logging 语义.
+            if msg.is_exact_instance_of::<PyString>() {
+                let text = msg.cast::<PyString>()?;
+                return string_to_rust(text);
+            }
+            if let Some(limit) = limit {
+                ensure_message_str_fits(py, msg, limit)?;
+            }
+            let rendered = msg.str()?;
+            return ensure_text_fits(string_to_rust(&rendered)?, limit);
+        }
+        if let Some(limit) = limit {
+            for item in tuple {
+                ensure_py_string_fits(&item, limit)?;
+            }
+        }
+        let text = if msg.is_exact_instance_of::<PyString>() {
+            // 精确 str 的 str() 恒等；直接借用，省掉每次格式化一次 Python 调用.
+            msg.clone()
+        } else {
+            msg.str()?.into_any()
+        };
+        if tuple.len() == 1 {
+            let first = tuple.get_item(0)?;
+            // 与 stdlib 一致：只要单个参数是 Mapping 就解包，不要求它 truthy.
+            // 空 dict 也要走 mapping 分支，否则 `log.info("plain", {})` 会被误当成
+            // 普通参数传给 `%` 并抛 "not all arguments converted".
+            if is_mapping(py, &first) {
+                let rendered = percent_format(py, &text, &first, limit)?;
+                return ensure_text_fits(rendered, limit);
+            }
+        }
+        let rendered = percent_format(py, &text, tuple, limit)?;
+        return ensure_text_fits(rendered, limit);
+    }
+
+    // 过滤器可以直接赋值 `record.args = mapping`，不必再包一层 tuple.
+    // 标准库 LogRecord.getMessage() 对假值 args 不做取模，因此空 Mapping 保持原文.
     let text = if msg.is_exact_instance_of::<PyString>() {
-        // 精确 str 的 str() 恒等；直接借用，省掉每次格式化一次 Python 调用.
         msg.clone()
     } else {
         msg.str()?.into_any()
     };
-    if args.len() == 1 {
-        let first = args.get_item(0)?;
-        // 与 stdlib 一致：只要单个参数是 Mapping 就解包，不要求它 truthy.
-        // 空 dict 也要走 mapping 分支，否则 `log.info("plain", {})` 会被误当成
-        // 普通参数传给 `%` 并抛 "not all arguments converted".
-        if is_mapping(py, &first) {
-            return percent_format(py, &text, &first);
+    if !args.is_truthy()? {
+        if let Some(limit) = limit {
+            ensure_message_str_fits(py, &text, limit)?;
+        }
+        return ensure_text_fits(string_to_rust(text.cast::<PyString>()?)?, limit);
+    }
+    let rendered = percent_format(py, &text, args, limit)?;
+    ensure_text_fits(rendered, limit)
+}
+
+/// 在复制前检查 Python 字符串按当前 UTF-8/backslashreplace 策略编码后的字节数.
+fn ensure_py_string_fits(value: &Bound<'_, PyAny>, limit: usize) -> PyResult<()> {
+    let Ok(text) = value.cast::<PyString>() else {
+        return Ok(());
+    };
+    if let Ok(text) = text.to_str() {
+        if text.len() > limit {
+            return Err(output_limit_error());
+        }
+        return Ok(());
+    }
+
+    // 含孤立代理项时不能借用 UTF-8；逐码点计算 backslashreplace 的实际长度，
+    // 避免先分配最多六倍于原字符串的临时编码缓冲.
+    let len = text.len()?;
+    let mut encoded_len = 0usize;
+    for index in 0..len {
+        let index = pyo3::ffi::Py_ssize_t::try_from(index)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        // SAFETY：text 是当前 GIL 下存活的 PyString，index 来自其自身长度且已窄化；
+        // PyUnicode_ReadChar 只读取一个码点并返回 borrowed 值.
+        let code = unsafe { pyo3::ffi::PyUnicode_ReadChar(text.as_ptr(), index) };
+        if code == u32::MAX {
+            return Err(PyErr::fetch(value.py()));
+        }
+        let width = if (0xd800..=0xdfff).contains(&code) {
+            6
+        } else {
+            char::from_u32(code)
+                .map(|ch| ch.len_utf8())
+                .ok_or_else(|| PyValueError::new_err("invalid Unicode code point in log message"))?
+        };
+        encoded_len = encoded_len
+            .checked_add(width)
+            .filter(|total| *total <= limit)
+            .ok_or_else(output_limit_error)?;
+    }
+    Ok(())
+}
+
+/// 复核已经由 CPython 或 Rust 生成的文本预算.
+fn ensure_text_fits(text: String, limit: Option<usize>) -> PyResult<String> {
+    if limit.is_some_and(|limit| text.len() > limit) {
+        return Err(output_limit_error());
+    }
+    Ok(text)
+}
+
+/// 追加文本前检查预算，避免先分配再拒绝.
+fn append_limited(out: &mut String, text: &str, limit: usize) -> PyResult<()> {
+    if out.len().saturating_add(text.len()) > limit {
+        return Err(output_limit_error());
+    }
+    out.push_str(text);
+    Ok(())
+}
+
+/// 有界地把 CR 替换成字面量 `\r`；无预算时保留零分配替换路径.
+fn replace_cr_bounded(text: String, limit: Option<usize>) -> PyResult<String> {
+    let Some(limit) = limit else {
+        return Ok(text.replace('\r', "\\r"));
+    };
+    let mut out = String::with_capacity(text.len().min(limit));
+    for ch in text.chars() {
+        match ch {
+            '\r' => append_limited(&mut out, "\\r", limit)?,
+            other => {
+                let mut encoded = [0u8; 4];
+                append_limited(&mut out, other.encode_utf8(&mut encoded), limit)?;
+            }
         }
     }
-    percent_format(py, &text, args)
+    Ok(out)
+}
+
+/// 有界压平普通异常消息中的物理换行，保持既有 traceback 结构语义.
+fn flatten_exception_bounded(text: String, limit: usize) -> PyResult<String> {
+    let mut out = String::with_capacity(text.len().min(limit));
+    let mut in_message = false;
+    for line in text.lines() {
+        let structural = line.starts_with("Traceback (most recent call last):")
+            || line.starts_with("During handling of the above exception")
+            || line.starts_with("The above exception was the direct cause")
+            || (!in_message && (line.starts_with("  File \"") || line.starts_with("    ")));
+        if !out.is_empty() {
+            if in_message && !structural {
+                append_limited(&mut out, "\\n", limit)?;
+            } else {
+                append_limited(&mut out, "\n", limit)?;
+            }
+        }
+        if in_message && !structural {
+            let sanitized =
+                replace_cr_bounded(line.to_string(), Some(limit.saturating_sub(out.len())))?;
+            append_limited(&mut out, &sanitized, limit)?;
+        } else {
+            append_limited(&mut out, line, limit)?;
+        }
+        in_message = !structural;
+    }
+    Ok(out)
+}
+
+/// 统一的单条输出预算错误，避免诊断文本泄漏原始巨型内容.
+pub(crate) fn output_limit_error() -> PyErr {
+    PyValueError::new_err("rendered JSON log record exceeds the 32 MiB output limit")
+}
+
+/// 无参数消息在内建 `str()` 前保守检查 repr/str 分配下界.
+fn ensure_message_str_fits(py: Python<'_>, value: &Bound<'_, PyAny>, limit: usize) -> PyResult<()> {
+    if repr_size_lower_bound(py, value, 0, &mut Vec::new(), limit, b's') > limit {
+        return Err(output_limit_error());
+    }
+    Ok(())
+}
+
+/// 在 CPython 分配格式化结果前，核对内建宽度/精度与字面量造成的输出下界.
+///
+/// 参数：`format` 是消息格式；`args` 是 tuple、Mapping 或标量；`limit` 是剩余字节预算.
+/// 返回：能够证明输出不超限时为 `Ok(())`；格式语法错误交给 CPython 原样报告.
+/// 错误：可证明的宽度、数值精度或字面量超过预算时返回统一 `PyValueError`.
+/// 原因：`PyUnicode_Format` 先分配完整结果，事后检查无法阻止 `%1000000000s`；
+/// 字符串宽度按每码点最多四字节保守计费，数值精度按最少位数计费.
+/// 自定义 `__index__`/`__str__` 的内部分配无法由 Rust 证明有界，仍由结果复核兜底.
+fn ensure_percent_format_fits(
+    py: Python<'_>,
+    format: &Bound<'_, PyAny>,
+    args: &Bound<'_, PyAny>,
+    limit: usize,
+) -> PyResult<()> {
+    let Ok(format) = format.cast::<PyString>() else {
+        return Ok(());
+    };
+    let Ok(format) = format.to_str() else {
+        return Ok(());
+    };
+    let bytes = format.as_bytes();
+    let tuple = args.cast::<PyTuple>().ok();
+    let mapping = if tuple.is_none() && is_mapping(py, args) {
+        Some(args)
+    } else {
+        None
+    };
+    let scalar = if tuple.is_none() && mapping.is_none() {
+        Some(args)
+    } else {
+        None
+    };
+    let mut arg_index = 0usize;
+    let mut minimum = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'%' {
+            minimum = minimum
+                .checked_add(1)
+                .filter(|total| *total <= limit)
+                .ok_or_else(output_limit_error)?;
+            index += 1;
+            continue;
+        }
+        index += 1;
+        if bytes.get(index) == Some(&b'%') {
+            minimum = minimum
+                .checked_add(1)
+                .filter(|total| *total <= limit)
+                .ok_or_else(output_limit_error)?;
+            index += 1;
+            continue;
+        }
+        let mut mapped_key = None;
+        if bytes.get(index) == Some(&b'(') {
+            let start = index + 1;
+            let Some(end) = format[start..].find(')') else {
+                return Ok(());
+            };
+            mapped_key = Some(&format[start..start + end]);
+            index = start + end + 1;
+        } else if tuple.is_none() && mapping.is_some() {
+            // 非 tuple 的 mapping 不支持位置转换；让 CPython 报告原异常.
+            return Ok(());
+        }
+        while matches!(bytes.get(index), Some(b'-' | b'+' | b' ' | b'#' | b'0')) {
+            index += 1;
+        }
+        let mut consumed_stars = false;
+        let width = if bytes.get(index) == Some(&b'*') {
+            consumed_stars = true;
+            index += 1;
+            let value = star_argument(py, tuple, &mut arg_index)?;
+            value.and_then(|value| usize::try_from(value.unsigned_abs()).ok())
+        } else {
+            let start = index;
+            while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                index += 1;
+            }
+            (start != index).then(|| parse_saturating_decimal(&bytes[start..index]))
+        };
+        let mut precision = None;
+        if bytes.get(index) == Some(&b'.') {
+            index += 1;
+            precision = if bytes.get(index) == Some(&b'*') {
+                consumed_stars = true;
+                index += 1;
+                let value = star_argument(py, tuple, &mut arg_index)?;
+                value.and_then(|value| (value >= 0).then_some(value as usize))
+            } else {
+                let start = index;
+                while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                    index += 1;
+                }
+                Some(if start == index {
+                    0
+                } else {
+                    parse_saturating_decimal(&bytes[start..index])
+                })
+            };
+        }
+        // CPython 接受 h/l/L 长度修饰；消息格式化不区分其宽度.
+        while matches!(bytes.get(index), Some(b'h' | b'l' | b'L')) {
+            index += 1;
+        }
+        let Some(conv) = bytes.get(index).copied() else {
+            return Ok(());
+        };
+        index += 1;
+        let value = if let Some(mapped_key) = mapped_key {
+            let source = if let Some(tuple) = tuple {
+                tuple.get_item(0).ok()
+            } else {
+                mapping.cloned()
+            };
+            source.and_then(|source| source.get_item(mapped_key).ok())
+        } else if let Some(tuple) = tuple {
+            tuple.get_item(arg_index).ok()
+        } else if arg_index == 0 {
+            scalar.cloned()
+        } else {
+            None
+        };
+        if !mapped_key.is_none() || !consumed_stars {
+            arg_index += 1;
+        }
+        let numeric = matches!(
+            conv,
+            b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'f' | b'F' | b'e' | b'E' | b'g' | b'G'
+        );
+        let known_nonnumeric = value.as_ref().is_some_and(|value| {
+            value.cast::<PyString>().is_ok() || value.is_none() && conv == b's'
+        });
+        let string_value = value
+            .as_ref()
+            .and_then(|value| value.cast::<PyString>().ok())
+            .and_then(|text| text.to_str().ok());
+        let width_bytes = width.map_or(0, |width| {
+            if matches!(conv, b's' | b'r' | b'a' | b'c') {
+                if let Some(text) = string_value {
+                    // 宽度补齐字符永远是 ASCII 空格，已有字符串按真实 UTF-8 长度计费.
+                    width.saturating_sub(text.chars().count())
+                } else {
+                    width.saturating_mul(4)
+                }
+            } else {
+                width
+            }
+        });
+        let precision_bytes = if numeric && !known_nonnumeric {
+            // 数值宽度与精度取较大值而非相加；额外 32 字节覆盖符号、小数点与指数.
+            precision.unwrap_or(0).saturating_add(32)
+        } else {
+            0
+        };
+        let integer_bytes = if matches!(
+            conv,
+            b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b's' | b'r' | b'a'
+        ) {
+            value
+                .as_ref()
+                .and_then(|value| integer_digits_lower_bound(py, value, conv))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let repr_bytes = if matches!(conv, b's' | b'r' | b'a') {
+            value.as_ref().map_or(0, |value| {
+                repr_size_lower_bound(py, value, 0, &mut Vec::new(), limit, conv)
+            })
+        } else {
+            0
+        };
+        minimum = minimum
+            .checked_add(
+                width_bytes
+                    .max(precision_bytes)
+                    .max(integer_bytes)
+                    .max(repr_bytes),
+            )
+            .filter(|total| *total <= limit)
+            .ok_or_else(output_limit_error)?;
+        if conv == b'c' {
+            // `%c` 至少产生一个码点，宽度为 0 时也不能漏算.
+            minimum = minimum
+                .checked_add(1)
+                .filter(|total| *total <= limit)
+                .ok_or_else(output_limit_error)?;
+        }
+    }
+    Ok(())
+}
+
+/// 用内置 int 的位宽估算十进制/八/十六进制转换的最小输出字节数.
+///
+/// 参数：`py` 是解释器；`value` 是待转换对象；`conv` 是整数或字符串转换符.
+/// 返回：内置 `int`（含子类）的保守下界；其他对象或查询失败返回 `None`.
+/// 原因：大整数转文本同样先分配完整结果；`bits * 30103 / 100000` 是十进制位数下界，
+/// 八/十六进制分别按三/四位一组计算，避免调用可能被重写的转换方法；
+/// `%s/%r/%a` 也按十进制估算，引号与转义至多增加常数倍.
+fn integer_digits_lower_bound(py: Python<'_>, value: &Bound<'_, PyAny>, conv: u8) -> Option<usize> {
+    if value.cast::<PyInt>().is_err() {
+        return None;
+    }
+    let int_type = py.import("builtins").ok()?.getattr("int").ok()?;
+    let bits = int_type
+        .getattr("__bit_length__")
+        .ok()?
+        .call1((value,))
+        .ok()?
+        .extract::<u64>()
+        .ok()?;
+    let digits = match conv {
+        b'o' => bits.div_ceil(3),
+        b'x' | b'X' => bits.div_ceil(4),
+        _ => bits.saturating_mul(30103) / 100000,
+    };
+    usize::try_from(digits).ok()
+}
+
+/// 保守估算内建对象 repr/str 在 `%s/%r/%a` 中的最小分配量.
+///
+/// 参数：`value` 是待转换对象；`depth` 限制预检递归；`stack` 检测环；
+/// `limit` 是剩余预算，超过即提前返回 `limit + 1`.
+/// 返回：可证明的输出下界；自定义对象或超深/环结构返回 0，交给结果复核.
+/// 原因：bytes、容器与控制字符/非 ASCII 字符串的 repr 会在 CPython 内部分配，
+/// 不能只检查原始字符串长度；逐字符最坏倍率避免为预检再复制一份文本.
+fn repr_size_lower_bound(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+    depth: usize,
+    stack: &mut Vec<usize>,
+    limit: usize,
+    conv: u8,
+) -> usize {
+    if depth > 32 {
+        return 0;
+    }
+    if let Ok(text) = value.cast::<PyString>() {
+        if let Ok(text) = text.to_str() {
+            return text
+                .chars()
+                .try_fold(2usize, |total, ch| {
+                    total.checked_add(repr_char_factor(ch, conv))
+                })
+                .unwrap_or(limit + 1)
+                .min(limit + 1);
+        }
+        return 0;
+    }
+    if let Ok(bytes) = value.cast::<PyBytes>() {
+        return bytes
+            .len()
+            .unwrap_or(0)
+            .saturating_mul(4)
+            .saturating_add(2)
+            .min(limit + 1);
+    }
+    if value.cast::<PyInt>().is_ok() {
+        return integer_digits_lower_bound(py, value, b'd').unwrap_or(0);
+    }
+    let pointer = value.as_ptr() as usize;
+    if stack.contains(&pointer) {
+        return 0;
+    }
+    stack.push(pointer);
+    let mut total = 2usize;
+    let result = if let Ok(items) = value.cast::<PyList>() {
+        for item in items {
+            total = total.saturating_add(repr_size_lower_bound(
+                py,
+                &item,
+                depth + 1,
+                stack,
+                limit,
+                conv,
+            ));
+            total = total.saturating_add(2);
+            if total > limit {
+                break;
+            }
+        }
+        total.min(limit + 1)
+    } else if let Ok(items) = value.cast::<PyTuple>() {
+        for item in items {
+            total = total.saturating_add(repr_size_lower_bound(
+                py,
+                &item,
+                depth + 1,
+                stack,
+                limit,
+                conv,
+            ));
+            total = total.saturating_add(2);
+            if total > limit {
+                break;
+            }
+        }
+        total.min(limit + 1)
+    } else if let Ok(items) = value.cast::<PyDict>() {
+        for (key, item) in items {
+            total = total
+                .saturating_add(repr_size_lower_bound(
+                    py,
+                    &key,
+                    depth + 1,
+                    stack,
+                    limit,
+                    conv,
+                ))
+                .saturating_add(repr_size_lower_bound(
+                    py,
+                    &item,
+                    depth + 1,
+                    stack,
+                    limit,
+                    conv,
+                ))
+                .saturating_add(4);
+            if total > limit {
+                break;
+            }
+        }
+        total.min(limit + 1)
+    } else if value.cast::<PySet>().is_ok() || value.is_instance_of::<pyo3::types::PyFrozenSet>() {
+        let items = match value.try_iter() {
+            Ok(items) => items,
+            Err(_) => {
+                stack.pop();
+                return 0;
+            }
+        };
+        for item in items {
+            let item = match item {
+                Ok(item) => item,
+                Err(_) => break,
+            };
+            total = total.saturating_add(repr_size_lower_bound(
+                py,
+                &item,
+                depth + 1,
+                stack,
+                limit,
+                conv,
+            ));
+            total = total.saturating_add(2);
+            if total > limit {
+                break;
+            }
+        }
+        total.min(limit + 1)
+    } else {
+        0
+    };
+    stack.pop();
+    result
+}
+
+/// 单个字符在指定转换下的最坏 UTF-8 字节数（引号由调用方另计）.
+fn repr_char_factor(ch: char, conv: u8) -> usize {
+    if conv == b's' {
+        return ch.len_utf8();
+    }
+    let code = ch as u32;
+    if code > 0x7f {
+        if conv == b'r' && !ch.is_control() {
+            // repr 保留可打印 Unicode；控制字符的 \u/\U 形式由下一分支覆盖.
+            return ch.len_utf8();
+        }
+        // `\Uxxxxxxxx` 加转义反斜线，覆盖 ascii() 的最长形式.
+        return 10;
+    }
+    if ch.is_control() || matches!(ch, '\\' | '\'' | '"') {
+        if matches!(ch, '\n' | '\r' | '\t' | '\\' | '\'' | '"') {
+            2
+        } else {
+            4
+        }
+    } else {
+        1
+    }
+}
+
+/// 无溢出地解析十进制宽度；超过机器整数时饱和到 `usize::MAX`.
+fn parse_saturating_decimal(digits: &[u8]) -> usize {
+    digits.iter().fold(0usize, |value, digit| {
+        value
+            .saturating_mul(10)
+            .saturating_add(usize::from(digit - b'0'))
+    })
+}
+
+/// 读取星号宽度/精度对应的 Python 整数，并区分正负溢出.
+///
+/// tuple 按消费顺序取值；mapping 不支持星号参数，直接交给 CPython 报错.
+/// 返回值：可表示为有符号机器整数时返回原值；巨大正数返回预算错误，
+/// 巨大负数保留给 CPython 报告其原生溢出异常.
+fn star_argument(
+    py: Python<'_>,
+    tuple: Option<&Bound<'_, PyTuple>>,
+    arg_index: &mut usize,
+) -> PyResult<Option<i64>> {
+    let Some(tuple) = tuple else {
+        return Ok(None);
+    };
+    let value = tuple.get_item(*arg_index)?;
+    *arg_index += 1;
+    let Ok(value) = value.cast::<PyInt>() else {
+        // 自定义 __index__ 可能产生副作用；不能为了预检额外调用一次而改变语义.
+        return Ok(None);
+    };
+    let mut overflow = 0;
+    // SAFETY：value 是当前 GIL 下存活的 PyInt；输出参数位于栈上，
+    // 函数不保留指针，溢出时不设置 Python 异常.
+    let number = unsafe { pyo3::ffi::PyLong_AsLongLongAndOverflow(value.as_ptr(), &mut overflow) };
+    if overflow > 0 {
+        return Err(output_limit_error());
+    }
+    if overflow < 0 {
+        return Ok(None);
+    }
+    if number == -1 && PyErr::occurred(py) {
+        return Err(PyErr::fetch(py));
+    }
+    Ok(Some(number))
 }
 
 /// 直接调用 CPython 的 `PyUnicode_Format`，避免每次 `%` 都走方法查找.
 ///
-/// 参数：`py` 是解释器；`format` 必须是 str；`args` 是 tuple 或 mapping.
+/// 参数：`py` 是解释器；`format` 必须是 str；`args` 是 tuple 或 mapping；
+/// `limit` 为 `Some` 时先做不分配大结果的宽度/精度预检.
 /// 返回：格式化后的 UTF-8 文本.
 /// 错误：CPython `%` 运算抛出的异常原样返回.
 fn percent_format(
     py: Python<'_>,
     format: &Bound<'_, PyAny>,
     args: &Bound<'_, PyAny>,
+    limit: Option<usize>,
 ) -> PyResult<String> {
+    if let Some(limit) = limit {
+        ensure_percent_format_fits(py, format, args, limit)?;
+    }
     // SAFETY：format/args 都是当前 GIL 下有效的 Python 对象；PyUnicode_Format
     // 返回新引用，失败时返回 null 并设置异常.
     let result = unsafe { pyo3::ffi::PyUnicode_Format(format.as_ptr(), args.as_ptr()) };
@@ -1586,7 +2364,11 @@ fn is_mapping(py: Python<'_>, value: &Bound<'_, PyAny>) -> bool {
     }
     py.import("collections.abc")
         .and_then(|module| module.getattr("Mapping"))
-        .and_then(|mapping| mapping.is_instance(value))
+        .and_then(|mapping| {
+            py.import("builtins")?
+                .call_method1("isinstance", (value, mapping))?
+                .extract::<bool>()
+        })
         .unwrap_or(false)
 }
 
@@ -1681,6 +2463,32 @@ fn drop_owned_ptr(py: Python<'_>, ptr: *mut pyo3::ffi::PyObject) {
 }
 
 pub fn format_exception_only(py: Python<'_>, exc_info: &Bound<'_, PyAny>) -> PyResult<String> {
+    format_exception_only_impl(py, exc_info, None)
+}
+
+/// JSON 路径使用的有界异常文本格式化.
+///
+/// 参数：`py` 是解释器；`exc_info` 是规范化的异常 tuple；`limit` 是字节上限.
+/// 返回：不超过 `limit` 的异常文本.
+/// 错误：异常参数或最终文本超限时返回 `PyValueError`；Python 调用失败原样返回.
+/// 原因：普通异常的大消息通常位于 `args` 中，先检查它可避免 traceback 模块先复制
+/// 巨型字符串；traceback 输出后再复核总长度，覆盖源码行等额外文本.
+pub(crate) fn format_exception_only_bounded(
+    py: Python<'_>,
+    exc_info: &Bound<'_, PyAny>,
+    limit: usize,
+) -> PyResult<String> {
+    format_exception_only_impl(py, exc_info, Some(limit))
+}
+
+fn format_exception_only_impl(
+    py: Python<'_>,
+    exc_info: &Bound<'_, PyAny>,
+    limit: Option<usize>,
+) -> PyResult<String> {
+    if let Some(limit) = limit {
+        ensure_exception_input_fits(exc_info, limit, 0)?;
+    }
     let tuple = exc_info.cast::<PyTuple>()?;
     let exc_type = tuple.get_item(0)?;
     let exc_value = tuple.get_item(1)?;
@@ -1690,12 +2498,16 @@ pub fn format_exception_only(py: Python<'_>, exc_info: &Bound<'_, PyAny>) -> PyR
         .call1((exc_type, exc_value))?;
     let mut text = String::new();
     for part in parts.try_iter()? {
-        text.push_str(&py_str(&part?));
+        let part = part?;
+        if let Some(limit) = limit {
+            ensure_py_string_fits(&part, limit.saturating_sub(text.len()))?;
+        }
+        text.push_str(&py_str(&part));
     }
     while text.ends_with('\n') {
         text.pop();
     }
-    Ok(text.replace('\r', "\\r"))
+    replace_cr_bounded(text, limit)
 }
 
 /// 渲染 traceback.
@@ -1704,6 +2516,30 @@ pub fn format_exception_only(py: Python<'_>, exc_info: &Bound<'_, PyAny>) -> PyR
 /// header；
 /// ExceptionGroup：保留结构化树，因为压平会破坏 `|` 缩进语义.
 pub fn format_exception(py: Python<'_>, exc_info: &Bound<'_, PyAny>) -> PyResult<String> {
+    format_exception_impl(py, exc_info, None)
+}
+
+/// JSON 路径使用的有界 traceback 格式化.
+///
+/// 参数：`py` 是解释器；`exc_info` 是规范化的异常 tuple；`limit` 是字节上限.
+/// 返回：不超过 `limit` 的异常文本.
+/// 错误：异常参数或最终文本超限时返回 `PyValueError`；Python 调用失败原样返回.
+pub(crate) fn format_exception_bounded(
+    py: Python<'_>,
+    exc_info: &Bound<'_, PyAny>,
+    limit: usize,
+) -> PyResult<String> {
+    format_exception_impl(py, exc_info, Some(limit))
+}
+
+fn format_exception_impl(
+    py: Python<'_>,
+    exc_info: &Bound<'_, PyAny>,
+    limit: Option<usize>,
+) -> PyResult<String> {
+    if let Some(limit) = limit {
+        ensure_exception_input_fits(exc_info, limit, 0)?;
+    }
     let tuple = exc_info.cast::<PyTuple>()?;
     let tb_type = tuple.get_item(0)?;
     let tb_value = tuple.get_item(1)?;
@@ -1714,7 +2550,11 @@ pub fn format_exception(py: Python<'_>, exc_info: &Bound<'_, PyAny>) -> PyResult
         .call1((tb_type, tb_value, tb_trace))?;
     let mut text = String::new();
     for part in parts.try_iter()? {
-        text.push_str(&py_str(&part?));
+        let part = part?;
+        if let Some(limit) = limit {
+            ensure_py_string_fits(&part, limit.saturating_sub(text.len()))?;
+        }
+        text.push_str(&py_str(&part));
     }
     // 标准库 `Formatter.formatException` 在调用自定义 `formatException` 前会去掉末尾换行；
     // 这里保持一致，让 sink 只补一个行尾.
@@ -1733,7 +2573,10 @@ pub fn format_exception(py: Python<'_>, exc_info: &Bound<'_, PyAny>) -> PyResult
         .lines()
         .any(|line| line.contains("Exception Group Traceback"));
     if is_exception_group {
-        return Ok(text.replace('\r', "\\r"));
+        return replace_cr_bounded(text, limit);
+    }
+    if let Some(limit) = limit {
+        return flatten_exception_bounded(text, limit);
     }
     let mut out: Vec<String> = Vec::new();
     let mut in_message = false;
@@ -1762,7 +2605,63 @@ pub fn format_exception(py: Python<'_>, exc_info: &Bound<'_, PyAny>) -> PyResult
             in_message = true;
         }
     }
-    Ok(out.join("\n"))
+    ensure_text_fits(out.join("\n"), limit)
+}
+
+/// 递归检查异常参数中可直接读取的字符串，避免 traceback 先复制巨型消息.
+///
+/// 只做预检，不调用用户 `__str__`/`__repr__`；自定义对象的内部分配无法从 Rust 侧
+/// 证明有界，最终文本仍由有界 formatter 复核.
+fn ensure_exception_input_fits(
+    exc_info: &Bound<'_, PyAny>,
+    limit: usize,
+    depth: usize,
+) -> PyResult<()> {
+    if depth > 32 {
+        return Ok(());
+    }
+    let Ok(tuple) = exc_info.cast::<PyTuple>() else {
+        return ensure_py_string_fits(exc_info, limit);
+    };
+    if tuple.len() > 1 {
+        ensure_exception_value_fits(&tuple.get_item(1)?, limit, depth)
+    } else {
+        Ok(())
+    }
+}
+
+/// 检查异常值及其嵌套容器中的字符串字节数.
+fn ensure_exception_value_fits(
+    value: &Bound<'_, PyAny>,
+    limit: usize,
+    depth: usize,
+) -> PyResult<()> {
+    if depth > 32 {
+        return Ok(());
+    }
+    if value.is_instance_of::<pyo3::exceptions::PyBaseException>() {
+        if let Ok(args) = value.getattr("args") {
+            return ensure_exception_value_fits(&args, limit, depth + 1);
+        }
+    }
+    if value.cast::<PyString>().is_ok() {
+        return ensure_py_string_fits(value, limit);
+    }
+    if let Ok(items) = value.cast::<PyTuple>() {
+        for item in items {
+            ensure_exception_value_fits(&item, limit, depth + 1)?;
+        }
+    } else if let Ok(items) = value.cast::<PyList>() {
+        for item in items {
+            ensure_exception_value_fits(&item, limit, depth + 1)?;
+        }
+    } else if let Ok(items) = value.cast::<PyDict>() {
+        for (key, item) in items {
+            ensure_exception_value_fits(&key, limit, depth + 1)?;
+            ensure_exception_value_fits(&item, limit, depth + 1)?;
+        }
+    }
+    Ok(())
 }
 
 /// 渲染一行所需的全部值.
@@ -1803,9 +2702,6 @@ struct Values {
     created: f64,
     /// 相对进程启动的毫秒数.
     relative_created: f64,
-    /// 模板动态 `extra` 字段的已格式化值；
-    /// 下标与 `Field::Extra` 一致.
-    extra: Vec<String>,
 }
 
 /// `render` 的输入；
@@ -1860,6 +2756,7 @@ fn resolve_extra(
         )));
     };
     let mut values = Vec::with_capacity(format.extra_specs.len());
+    let mut total_bytes = 0usize;
     for spec in &format.extra_specs {
         let Some(value) = extra.get_item(spec.name.as_ref())? else {
             return Err(PyValueError::new_err(format!(
@@ -1874,6 +2771,12 @@ fn resolve_extra(
             Ok(text) => string_to_rust(text)?,
             Err(_) => py_str(&rendered),
         };
+        total_bytes = total_bytes
+            .checked_add(text.len())
+            .filter(|total| *total <= MAX_SANITIZED_BYTES)
+            .ok_or_else(|| {
+                PyValueError::new_err("rendered log record exceeds the 32 MiB output limit")
+            })?;
         values.push(text);
     }
     Ok(values)
@@ -1916,21 +2819,36 @@ fn render_impl(
     let extra_values = resolve_extra(py, format, input.extra.as_ref().map(|dict| dict.bind(py)))?;
     // 默认模板等「message 在末尾」的模板：缓存 message 之前的 header，
     // 命中时跳过时间/caller/模板遍历，只做一次前缀追加和 message 复制.
-    if format.fast_message.is_some() {
+    if format.fast_message.is_some() && !date_fmt.contains("%f") && !format.needs.level_name {
         // SAFETY：PyThread_get_thread_ident 返回当前 OS 线程标识，只读且不涉及
         // GIL 状态；调用点已持有 `py`（GIL），满足 CPython 对该 API 的要求.
         let thread = unsafe { pyo3::ffi::PyThread_get_thread_ident() } as u64;
+        let millis = if format.needs.asctime
+            || format.pieces.iter().any(|piece| {
+                matches!(
+                    piece,
+                    Piece::Field {
+                        field: Field::Msecs,
+                        ..
+                    }
+                )
+            }) {
+            (created_ns / 1_000_000) as u64
+        } else {
+            // 纯静态 header 不按毫秒分裂，否则每秒 1000 条会复制同一前缀 1000 份.
+            0
+        };
         let key = PrefixKey {
             cache_id: format.cache_id,
             level: input.levelno,
-            millis: (created_ns / 1_000_000) as u64,
+            millis,
             thread,
             pid: std::process::id(),
             caller: input.caller.caller_id,
             lineno: input.caller.lineno(),
             logger: input.logger_hash,
         };
-        let cached = PREFIX_CACHE.with(|cache| cache.borrow().get(&key).cloned());
+        let cached = PREFIX_CACHE.with(|cache| cache.borrow().entries.get(&key).cloned());
         let prefix = match cached {
             Some(prefix) => prefix,
             None => {
@@ -1947,17 +2865,31 @@ fn render_impl(
                 };
                 let text = render_at(py, format, date_fmt, prefix_input, created_ns, &[])?;
                 let prefix: Arc<str> = Arc::from(text);
-                PREFIX_CACHE.with(|cache| {
-                    let mut cache = cache.borrow_mut();
-                    if cache.len() >= PREFIX_CACHE_LIMIT {
-                        cache.clear();
-                    }
-                    cache.insert(key, Arc::clone(&prefix));
-                });
+                // 大 header 保留单条输出即可；缓存它只会按毫秒复制数 MB 副本.
+                if prefix.len() <= PREFIX_ENTRY_MAX_BYTES {
+                    PREFIX_CACHE.with(|cache| {
+                        let mut cache = cache.borrow_mut();
+                        if cache.bytes.saturating_add(prefix.len()) > PREFIX_CACHE_MAX_BYTES {
+                            cache.entries.clear();
+                            cache.bytes = 0;
+                        }
+                        if cache.entries.len() >= PREFIX_CACHE_LIMIT {
+                            cache.entries.clear();
+                            cache.bytes = 0;
+                        }
+                        cache.bytes = cache.bytes.saturating_add(prefix.len());
+                        cache.entries.insert(key, Arc::clone(&prefix));
+                    });
+                }
                 prefix
             }
         };
         let message = input.message;
+        if prefix.len().saturating_add(message.len()) > MAX_SANITIZED_BYTES {
+            return Err(PyValueError::new_err(
+                "rendered log record exceeds the 32 MiB output limit",
+            ));
+        }
         let out = if prefix.is_empty() {
             // 纯 %(message)s 模板：直接复用已格式化的 message，避免再分配/复制一次.
             message
@@ -1994,15 +2926,40 @@ struct PrefixKey {
     logger: u64,
 }
 
+/// 线程本地前缀缓存；条目数与总字节数双重封顶.
+#[derive(Default)]
+struct PrefixCache {
+    entries: HashMap<PrefixKey, Arc<str>>,
+    bytes: usize,
+}
+
 thread_local! {
     /// 每条线程独立的 header 前缀缓存；
-    /// 上限固定，超过后整体清空，避免长进程无限增长.
-    static PREFIX_CACHE: RefCell<HashMap<PrefixKey, Arc<str>>> =
-        RefCell::new(HashMap::new());
+    /// 超过任一边界后整体清空，避免长进程无限增长.
+    static PREFIX_CACHE: RefCell<PrefixCache> = RefCell::new(PrefixCache::default());
 }
 
 /// 前缀缓存条目上限.
 const PREFIX_CACHE_LIMIT: usize = 4096;
+/// 单线程前缀缓存总字节上限.
+const PREFIX_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// 超过该大小的单条前缀不缓存，避免少量巨型 header 耗尽全部预算.
+const PREFIX_ENTRY_MAX_BYTES: usize = 64 * 1024;
+
+/// 限制单条渲染结果的峰值大小.
+///
+/// 参数：`out` 是当前已拼接的模板输出.
+/// 返回：未超过 32 MiB 时为 `Ok(())`.
+/// 错误：重复引用大字段导致输出超限时返回 `ValueError`.
+/// 原因：模板可在运行期重复引用同一个大消息，必须逐段检查，不能等全部拼接后才发现.
+fn ensure_render_budget(out: &str) -> PyResult<()> {
+    if out.len() > MAX_SANITIZED_BYTES {
+        return Err(PyValueError::new_err(
+            "rendered log record exceeds the 32 MiB output limit",
+        ));
+    }
+    Ok(())
+}
 
 /// 渲染 header + traceback 的完整路径.
 ///
@@ -2076,7 +3033,6 @@ fn render_at(
         level_no: input.levelno,
         created,
         relative_created: (created_ns.saturating_sub(start)) as f64 / 1_000_000.0,
-        extra: extra_values.to_vec(),
     };
 
     let mut out = String::with_capacity(160 + values.message.len());
@@ -2093,9 +3049,10 @@ fn render_at(
                 if let Field::Extra(index) = field {
                     // 值已经由 Python `%` 按完整 flags/宽度/精度格式化，直接追加；
                     // 不能再走一次数值/宽度转换.
-                    if let Some(text) = values.extra.get(*index as usize) {
+                    if let Some(text) = extra_values.get(*index as usize) {
                         out.push_str(text);
                     }
+                    ensure_render_budget(&out)?;
                     continue;
                 }
                 let value = field_value(*field, &values);
@@ -2104,6 +3061,7 @@ fn render_at(
                 }
             }
         }
+        ensure_render_budget(&out)?;
     }
     finish_output(
         py,
@@ -2309,7 +3267,20 @@ pub fn py_str(value: &Bound<'_, PyAny>) -> String {
 mod tests {
     use super::{non_finite_text, normalize_exponent, python_general, trim_trailing_zeros};
 
-    // 期望值全部来自 CPython 3.12 的 `'%e' % value` / `'%g' % value`.
+    #[test]
+    fn template_width_precision_and_total_budget_are_bounded() {
+        assert!(super::CompiledFormat::compile("%(message)65536s").is_ok());
+        assert!(super::CompiledFormat::compile("%(message)65537s").is_err());
+        assert!(super::CompiledFormat::compile("%(message).4096s").is_ok());
+        assert!(super::CompiledFormat::compile("%(message).4097s").is_err());
+        assert!(super::CompiledFormat::compile("%(message).999999999999999999999s").is_err());
+        assert!(super::CompiledFormat::compile("%(message).s").is_ok());
+        assert!(super::CompiledFormat::compile(&"%(message)65536s".repeat(17)).is_err());
+        assert!(super::CompiledFormat::compile(&"%(message)s".repeat(3)).is_ok());
+        assert!(super::ensure_render_budget(&"x".repeat(super::MAX_SANITIZED_BYTES + 1)).is_err());
+    }
+
+    /// 期望值全部来自 CPython 3.12 的 `'%e' % value` / `'%g' % value`.
     #[test]
     fn exponents_match_python() {
         assert_eq!(normalize_exponent(&format!("{:.6e}", 0.0)), "0.000000e+00");

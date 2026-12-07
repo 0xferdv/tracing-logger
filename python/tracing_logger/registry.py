@@ -21,7 +21,11 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import functools
+import inspect
+import itertools
 import logging
+import math
 import os
 import sys
 import threading
@@ -36,6 +40,7 @@ from typing import Any, Final, NamedTuple
 from tracing_logger import _core
 from tracing_logger.config import DEFAULT_DATE_FORMAT, DEFAULT_FORMAT, DEFAULT_NAME, LoggerConfig
 from tracing_logger.lock import (
+    InstanceLock,
     acquire_instance_lock,
     close_all_after_fork,
     release_instance_lock,
@@ -60,10 +65,17 @@ _PATH_OWNERS_BY_DIR: Final[dict[str, dict[str, str]]] = {}
 # `_PATH_IDENTITIES` 记录占位时每个路径看到的身份，释放时精确回收.
 _PATH_IDENTITIES: Final[dict[str, tuple[int, int]]] = {}
 _PATH_IDENTITY_OWNERS: Final[dict[tuple[int, int], str]] = {}
+# owner -> 实际占用的绝对路径键；释放时不能按可能已变化的 cwd 重新推导.
+_RESERVED_PATH_KEYS: Final[dict[str, tuple[str, ...]]] = {}
+# 正在复制父过滤器的新 child 名；get_logger 快路径必须等它完整发布后再返回.
+_FILTER_PENDING: Final[set[str]] = set()
 _RUNTIME_OWNER_PREFIX = "runtime:"
-# 全局注册表构建持有的单实例锁路径. 全局 force/shutdown 只释放这些，
-# 不能误放显式 Runtime 仍需要的跨进程锁.
-_GLOBAL_LOCK_PATHS: Final[set[Path]] = set()
+# 全局 logger 的占用者也必须唯一：同名 prune/重建期间，旧 writer 尚未退出时，
+# 新条目不能因为 owner 字符串相同而绕过路径冲突检查.
+_GLOBAL_OWNER_IDS = itertools.count(1)
+# 全局注册表构建持有的单实例锁 lease. 只释放这些精确对象，
+# 不能误放显式 Runtime 或调用方直接持有的跨进程锁.
+_GLOBAL_LOCK_LEASES: Final[set[InstanceLock]] = set()
 _LOCK = threading.RLock()
 
 # setup_logging / shutdown / force 重建的串行锁.
@@ -146,6 +158,10 @@ _ASYNC_EXECUTOR: _BoundedExecutor | None = None
 _ASYNC_EXECUTOR_LOCK = threading.Lock()
 _ASYNC_EXECUTOR_WORKERS = max(2, min(8, (os.cpu_count() or 4)))
 _ASYNC_EXECUTOR_LIMIT = 4096
+# 生命周期控制不能排在异步日志槽位后面，否则慢日志会无限推迟 shutdown 的超时起点.
+_ASYNC_CONTROL_EXECUTOR: _BoundedExecutor | None = None
+_ASYNC_CONTROL_EXECUTOR_LOCK = threading.Lock()
+_ASYNC_CONTROL_EXECUTOR_LIMIT = 64
 
 
 class _AsyncSlotGate:
@@ -261,7 +277,7 @@ def _async_executor() -> _BoundedExecutor:
         return _ASYNC_EXECUTOR
 
 
-async def _offload_async_log(pending: Any) -> None:
+async def _offload_async_log(pending: Any) -> Any:
     """把一条待写记录延迟提交到专用 executor.
 
     协程只有在 await 时才提交；未 await 的 ainfo 仍不会产生日志，与原有
@@ -274,8 +290,7 @@ async def _offload_async_log(pending: Any) -> None:
     # 写线程被 sink 占着，executor 任务又要等写线程。直接同步写出，
     # route_record 会把重入写兜底到 stderr.
     if _core.is_writer_thread():
-        pending()
-        return
+        return pending()
     executor = _async_executor()
     await executor.gate.acquire()
     try:
@@ -288,12 +303,176 @@ async def _offload_async_log(pending: Any) -> None:
         # 背压直接压到事件循环线程上；默认 executor 也已关闭时再同步写出，
         # 保证记录不丢.
         try:
-            await asyncio.to_thread(pending)
+            return await asyncio.to_thread(pending)
         except RuntimeError:
-            pending()
-        return
+            return pending()
     future.add_done_callback(lambda _future: executor.gate.release())
-    await asyncio.wrap_future(future)
+    return await asyncio.wrap_future(future)
+
+
+def _async_control_executor() -> _BoundedExecutor:
+    """返回独立的有界控制 executor，避免生命周期调用被日志槽位饥饿."""
+    global _ASYNC_CONTROL_EXECUTOR
+    with _ASYNC_CONTROL_EXECUTOR_LOCK:
+        if _ASYNC_CONTROL_EXECUTOR is None:
+            _ASYNC_CONTROL_EXECUTOR = _BoundedExecutor(2, _ASYNC_CONTROL_EXECUTOR_LIMIT)
+        return _ASYNC_CONTROL_EXECUTOR
+
+
+def _partial_timeout_location(
+    pending: functools.partial,
+) -> tuple[bool, int] | None:
+    """定位 partial 已绑定的 timeout 参数.
+
+    参数：`pending` 是待执行的控制调用.
+    返回：`(is_keyword, index)`；关键字绑定返回 `(True, -1)`，位置绑定返回
+    `(False, 参数在 pending.args 中的下标)`。没有 timeout 参数时返回 `None`.
+    原因：控制入口可能用关键字或位置参数传 timeout；普通 PendingRecord/无 timeout
+    的 partial 必须原样执行，不能假设 `pending.keywords["timeout"]` 一定存在.
+    """
+    keywords = pending.keywords or {}
+    if "timeout" in keywords:
+        return True, -1
+    try:
+        signature = inspect.signature(pending.func)
+    except (TypeError, ValueError):
+        return None
+    parameter = signature.parameters.get("timeout")
+    if parameter is None or parameter.kind not in (
+        inspect.Parameter.POSITIONAL_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        return None
+    positional_names = [
+        name
+        for name, item in signature.parameters.items()
+        if item.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    index = positional_names.index("timeout")
+    if index >= len(pending.args):
+        return None
+    return False, index
+
+
+def _control_timeout(pending: Any) -> float | None:
+    """从控制调用 partial 中取调用方 timeout，供 executor 门限共享.
+
+    参数：`pending` 是 Logger 异步控制方法生成的 `functools.partial`.
+    返回：显式 timeout；日志 `PendingRecord` 或没有该参数时返回 `None`.
+    """
+    if not isinstance(pending, functools.partial):
+        return None
+    location = _partial_timeout_location(pending)
+    if location is None:
+        return None
+    is_keyword, index = location
+    value = pending.keywords["timeout"] if is_keyword else pending.args[index]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _pending_with_remaining_timeout(pending: Any, deadline: float | None) -> Any:
+    """把控制调用的 timeout 替换为槽位等待后的剩余预算.
+
+    参数：`pending` 是待执行调用；`deadline` 是单调时钟总预算终点.
+    返回：绑定了剩余 timeout 的新 partial；无法定位 timeout 时原样返回 `pending`.
+    原因：剩余预算必须在 worker 真正开始执行前计算，才能把线程调度延迟也计入
+    调用方总预算；无 timeout 的调用保持原语义.
+    """
+    if deadline is None or not isinstance(pending, functools.partial):
+        return pending
+    location = _partial_timeout_location(pending)
+    if location is None:
+        return pending
+    remaining = max(deadline - time.monotonic(), 0.0)
+    is_keyword, index = location
+    keywords = dict(pending.keywords or {})
+    if is_keyword:
+        keywords["timeout"] = remaining
+        return functools.partial(pending.func, *pending.args, **keywords)
+    args = list(pending.args)
+    args[index] = remaining
+    return functools.partial(pending.func, *args, **keywords)
+
+
+def _control_deadline(timeout: float | None) -> float | None:
+    """把控制调用 timeout 转成单调 deadline；非法值立即报错.
+
+    参数：`timeout` 是调用方总预算秒数，`None` 表示不额外限制门限等待.
+    返回：单调时钟 deadline，或 `None`.
+    错误：非有限数或负数以外的非法值返回 `ValueError`.
+    """
+    if timeout is None:
+        return None
+    if not math.isfinite(timeout):
+        raise ValueError("timeout must be a finite number")
+    return time.monotonic() + max(timeout, 0.0)
+
+
+async def _await_control(awaitable: Any, deadline: float | None) -> Any:
+    """在调用方 deadline 内等待控制槽位；超时取消等待而不提交工作."""
+    if deadline is None:
+        return await awaitable
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        return await asyncio.wait_for(awaitable, remaining)
+    # timeout=0 仍给立即可用的槽位一次调度机会，避免把无竞争的 ashutdown(0)
+    # 误报成超时；真正阻塞的 acquire 会在本次让出后取消.
+    task = asyncio.ensure_future(awaitable)
+    await asyncio.sleep(0)
+    if task.done():
+        return task.result()
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    raise TimeoutError
+
+
+async def _offload_async_control(
+    pending: Any, *, timeout: float | None = None
+) -> Any:
+    """在独立控制 executor 中运行生命周期/获取 logger 的异步入口.
+
+    与日志 executor 隔离，保证 `ashutdown(timeout=...)` 的等待预算从自身开始计算，
+    而不是先无限等待异步日志槽位. `timeout` 是槽位等待与 pending 执行共用的总预算；
+    拿到槽位后把剩余时间传给 pending，避免两段等待各消耗一次完整 timeout.
+    """
+    if _core.is_writer_thread():
+        return pending()
+    executor = _async_control_executor()
+    deadline = _control_deadline(timeout)
+    await _await_control(executor.gate.acquire(), deadline)
+
+    def run_pending() -> Any:
+        # 在 worker 内计算剩余预算，把提交后等待线程调度的耗时也计入总预算.
+        return _pending_with_remaining_timeout(pending, deadline)()
+
+    try:
+        future = executor.submit(run_pending)
+    except BaseException as error:
+        executor.gate.release()
+        if not isinstance(error, RuntimeError):
+            raise
+        try:
+            return await asyncio.to_thread(run_pending)
+        except RuntimeError:
+            return run_pending()
+    future.add_done_callback(lambda _future: executor.gate.release())
+    return await asyncio.wrap_future(future)
+
+
+async def _dispatch_async(pending: Any) -> Any:
+    """Runtime 默认异步入口：日志走日志 executor，控制走独立控制 executor."""
+    if isinstance(pending, _core.PendingRecord):
+        return await _offload_async_log(pending)
+    return await _offload_async_control(
+        pending, timeout=_control_timeout(pending)
+    )
+
 
 # 默认配置与启用状态; shutdown 后置为未启用.
 _DEFAULT_CONFIG: LoggerConfig | None = None
@@ -318,11 +497,18 @@ def _reject_from_writer(operation: str) -> None:
 
 
 class _Entry(NamedTuple):
-    """注册表条目: Logger 对象、运行时与初始化配置."""
+    """注册表条目: Logger 对象、运行时、初始化配置与路径占用者."""
 
     logger: _core.Logger
     runtime: _core.Runtime
     config: LoggerConfig
+    owner: str = ""
+    lock_paths: tuple[Path, ...] = ()
+    lock_leases: tuple[InstanceLock, ...] = ()
+
+
+# 与 `_STOPPING` 一一对应的全局条目；用于旧 writer 最终退出后精确归还路径.
+_STOPPING_ENTRIES: Final[list[_Entry]] = []
 
 
 def setup_logging(config: LoggerConfig | None = None, *, force: bool = False) -> None:
@@ -347,7 +533,7 @@ def setup_logging(config: LoggerConfig | None = None, *, force: bool = False) ->
     with _LIFECYCLE_LOCK:
         # 上次关停若超时, 旧写线程可能还活着: 先尝试收掉, 失败就拒绝重建.
         _retry_stopping_locked()
-        stale: list[Any] = []
+        stale_entries: list[_Entry] = []
         with _LOCK:
             # 先等正在进行的初始化收尾: 它们要么发布到注册表(随后被 force 一起停掉),
             # 要么看到 _ARMED=False 而自行放弃, 不会留下漏网的运行时.
@@ -372,9 +558,10 @@ def setup_logging(config: LoggerConfig | None = None, *, force: bool = False) ->
                     # _REBUILDING 让新调用等待重建完成，而不是拿到只走 stderr 兜底的 facade.
                     _REBUILDING = True
                     _ARMED = False
-                    stale = [entry.runtime for entry in _REGISTRY.values()]
+                    stale_entries = list(_REGISTRY.values())
                     _REGISTRY.clear()
-                    _drop_global_path_owners_locked()
+                    # 路径占用保留到旧 writer 确认退出；超时或中断时新 Runtime
+                    # 仍会因同路径冲突而拒绝，不会与旧写线程双写.
                     # 旧配置时代留下的空闲回收记忆（重建配置后按名重建应走新默认）.
                     _PRUNED_CONFIGS.clear()
                     _IDLE_STATS.clear()
@@ -385,15 +572,21 @@ def setup_logging(config: LoggerConfig | None = None, *, force: bool = False) ->
                 # 条件变量必须在状态改完之后打开: 等在外面的初始化会自动看到新的 _ARMED.
                 _end_lifecycle_locked()
 
-        if stale:  # 排空在 _LOCK 外(锁内不做 I/O), 但仍在生命周期锁内
+        if stale_entries:  # 排空在 _LOCK 外(锁内不做 I/O), 但仍在生命周期锁内
             try:
-                failed, _clean = _stop_runtimes(stale, None)
+                failed_entries, _clean = _stop_entries_and_release_paths(
+                    stale_entries, None
+                )
             except BaseException:
+                # 中断时无法确认哪些 writer 已退出：全部留在待重试账本，
+                # 路径和锁继续保持，直到后续 setup/shutdown 完整收尾.
+                _STOPPING.extend(entry.runtime for entry in stale_entries)
+                _STOPPING_ENTRIES.extend(stale_entries)
                 with _LOCK:
                     _REBUILDING = False
                     _BUILD_COND.notify_all()
                 raise
-            if not failed:
+            if not failed_entries:
                 # 先释放旧锁，再重新启用；反过来会让重建期间新建的 logger
                 # 被锁清理误释放. 只释放全局注册表持有的锁，显式 Runtime 的锁不动.
                 _release_global_instance_locks()
@@ -402,7 +595,8 @@ def setup_logging(config: LoggerConfig | None = None, *, force: bool = False) ->
                     _REBUILDING = False
                     _BUILD_COND.notify_all()
             else:
-                _STOPPING.extend(failed)
+                _STOPPING.extend(entry.runtime for entry in failed_entries)
+                _STOPPING_ENTRIES.extend(failed_entries)
                 with _LOCK:
                     _REBUILDING = False
                     _BUILD_COND.notify_all()
@@ -547,7 +741,7 @@ def get_logger(name: str | None = None, config: LoggerConfig | None = None, **ov
     # 高频路径: 已初始化的名字直接返回. 这里不调用 Rust 的 writer 检查，
     # 避免每次取 logger 都跨一次 FFI；真正需要建房时才检查 writer.
     entry = _REGISTRY.get(resolved)
-    if entry is not None:
+    if entry is not None and resolved not in _FILTER_PENDING:
         return entry.logger
     _reject_from_writer("get_logger")
 
@@ -556,7 +750,7 @@ def get_logger(name: str | None = None, config: LoggerConfig | None = None, **ov
     while True:
         # 首次初始化/force 竞态: 再次检查缓存, 避免重复构造配置.
         entry = _REGISTRY.get(resolved)
-        if entry is not None:
+        if entry is not None and resolved not in _FILTER_PENDING:
             return entry.logger
 
         # 按名初始化: 同名首次调用只有一个线程真正初始化; 不同名字各用一把锁.
@@ -598,8 +792,8 @@ def get_logger(name: str | None = None, config: LoggerConfig | None = None, **ov
             # 关停/强制重建抢在前面, 或同名已被另一条路径发布: 这套刚初始化好的运行时
             # 既不能留在注册表外, 也不能和别人的写线程同时写一份日志.
             entry.runtime.stop()
-            for path in locked:
-                release_instance_lock(path)
+            for lease in locked:
+                release_instance_lock(lease)
             if existing is not None:
                 return existing.logger
             with _LOCK:
@@ -883,6 +1077,7 @@ def _clear_path_owners_locked() -> None:
     _PATH_OWNERS_BY_DIR.clear()
     _PATH_IDENTITIES.clear()
     _PATH_IDENTITY_OWNERS.clear()
+    _RESERVED_PATH_KEYS.clear()
 
 
 def _reserve_paths_locked(name: str, config: LoggerConfig, *, owner: str | None = None) -> None:
@@ -945,6 +1140,7 @@ def _reserve_paths_locked(name: str, config: LoggerConfig, *, owner: str | None 
         if identity is not None:
             _PATH_IDENTITIES[key] = identity
             _PATH_IDENTITY_OWNERS[identity] = owner
+    _RESERVED_PATH_KEYS[owner] = tuple(keys)
 
 
 def _release_paths_locked(name: str, config: LoggerConfig, *, owner: str | None = None) -> None:
@@ -955,7 +1151,10 @@ def _release_paths_locked(name: str, config: LoggerConfig, *, owner: str | None 
     直接清空 `_PATH_OWNERS` 会把其他 logger 的占用一起放掉.
     """
     owner = owner or name
-    for key in _path_keys(name, config):
+    keys = _RESERVED_PATH_KEYS.pop(owner, None)
+    if keys is None:
+        keys = tuple(_path_keys(name, config))
+    for key in keys:
         _path_owner_remove_locked(key, owner)
 
 
@@ -964,6 +1163,7 @@ def _drop_global_path_owners_locked() -> None:
     for key, owner in list(_PATH_OWNERS.items()):
         if not owner.startswith(_RUNTIME_OWNER_PREFIX):
             _path_owner_remove_locked(key, owner)
+            _RESERVED_PATH_KEYS.pop(owner, None)
 
 
 def _release_global_instance_locks() -> None:
@@ -973,10 +1173,10 @@ def _release_global_instance_locks() -> None:
     显式 Runtime 仍可能在使用同一批路径，跨进程互斥不能被全局 force/shutdown 破坏.
     """
     with _LOCK:
-        paths = list(_GLOBAL_LOCK_PATHS)
-        _GLOBAL_LOCK_PATHS.clear()
-    for path in paths:
-        release_instance_lock(path)
+        leases = list(_GLOBAL_LOCK_LEASES)
+        _GLOBAL_LOCK_LEASES.clear()
+    for lease in leases:
+        release_instance_lock(lease)
 
 
 def _config_lock_paths(name: str, config: LoggerConfig) -> tuple[Path, ...]:
@@ -995,25 +1195,24 @@ def _config_lock_paths(name: str, config: LoggerConfig) -> tuple[Path, ...]:
         if key in seen:
             continue
         seen.add(key)
-        locks.append(lock)
+        # 获取与释放都使用绝对路径，避免进程在两者之间 chdir 后释放错误锁文件.
+        locks.append(Path(os.path.abspath(lock)))
     return tuple(locks)
 
 
-def _acquire_config_locks(name: str, config: LoggerConfig) -> tuple[Path, ...]:
+def _acquire_config_locks(name: str, config: LoggerConfig) -> tuple[InstanceLock, ...]:
     """获取本配置的全部单实例锁；中途失败回滚已获取的锁.
 
-    返回：本次实际获取的锁路径；调用方在放弃发布时必须逐个
-    `release_instance_lock()`，不能用 `release_all_instance_locks()`，
-    否则会误放其他 logger 的锁.
+    返回：本次实际获取的精确 lease；调用方必须逐个按对象释放，
+    不能用 `release_all_instance_locks()`，否则会误放其他 logger 的锁.
     """
-    acquired: list[Path] = []
+    acquired: list[InstanceLock] = []
     try:
         for path in _config_lock_paths(name, config):
-            acquire_instance_lock(path)
-            acquired.append(path)
+            acquired.append(acquire_instance_lock(path, _registry=True))
     except BaseException:
-        for path in acquired:
-            release_instance_lock(path)
+        for lease in acquired:
+            release_instance_lock(lease)
         raise
     return tuple(acquired)
 
@@ -1052,7 +1251,9 @@ def _assemble_and_publish(
     """
     entry: _Entry | None = None
     locked: tuple[Path, ...] = ()
+    lock_leases: tuple[InstanceLock, ...] = ()
     reserved = False
+    owner = f"global:{next(_GLOBAL_OWNER_IDS)}"
     try:
         # 同一配置内的重复文件路径必须在启动时拒绝：原生后端按 offset 写入，
         # 两个 sink 打开同一文件会静默互相覆盖.
@@ -1060,7 +1261,8 @@ def _assemble_and_publish(
         # 先拿锁再建 runtime：sink 构造（尤其是 Python 回退实现）可能立刻打开
         # 文件，不能在没有单实例保护时先碰磁盘.
         if config.instance_lock:
-            locked = _acquire_config_locks(name, config)
+            lock_leases = _acquire_config_locks(name, config)
+            locked = tuple(lease.path for lease in lock_leases)
         # 上限检查与路径占位必须在创建运行时之前完成：被拒绝的调用不应启动
         # 写线程、注册运行时再停掉，也不应留下任何磁盘副作用.
         with _LOCK:
@@ -1078,16 +1280,18 @@ def _assemble_and_publish(
             # 才会改状态/清表, 所以这里看到 True 就说明发布是安全的.
             published = existing is None and _ARMED
             if published:
-                _reserve_paths_locked(name, config)
+                _reserve_paths_locked(name, config, owner=owner)
                 reserved = True
-        entry = _build_entry(name, config)
+        entry = _build_entry(name, config)._replace(
+            owner=owner, lock_paths=locked, lock_leases=lock_leases
+        )
         # fork 子进程重建同名 logger 时，把父进程注册过的过滤器重新挂上.
         for inherited_filter in _FORK_FILTERS.get(name, ()):
             entry.logger.add_filter(inherited_filter)
         if published:
             with _LOCK:
                 _REGISTRY[name] = entry
-                _GLOBAL_LOCK_PATHS.update(locked)
+                _GLOBAL_LOCK_LEASES.update(lock_leases)
                 now = time.monotonic()
                 _IDLE_STATS[name] = (0, now, now)
                 _PRUNED_CONFIGS.pop(name, None)
@@ -1097,9 +1301,9 @@ def _assemble_and_publish(
             entry.runtime.stop()
         if reserved:
             with _LOCK:
-                _release_paths_locked(name, config)
-        for path in locked:
-            release_instance_lock(path)
+                _release_paths_locked(name, config, owner=owner)
+        for lease in lock_leases:
+            release_instance_lock(lease)
         with _LOCK:
             _leave_build_locked()
         raise
@@ -1108,7 +1312,21 @@ def _assemble_and_publish(
     assert entry is not None  # 走到这里说明没有异常, 初始化一定成功
     if published:
         _warn_if_many_loggers()
-    return entry, published, existing, locked
+    return entry, published, existing, lock_leases
+
+
+def _copy_parent_filters(parent: _core.Logger, child: _core.Logger) -> None:
+    """按对象身份补齐父过滤器，重复调用不会重复添加.
+
+    参数：`parent` 提供过滤器快照；`child` 是接收过滤器的已有或新建 logger.
+    返回：无.
+    原因：已存在的子 logger 可能先被独立创建，`getChild` 仍必须兑现继承契约.
+    """
+    existing = {id(item) for item in child.filters}
+    for record_filter in parent.filters:
+        if id(record_filter) not in existing:
+            child.add_filter(record_filter)
+            existing.add(id(record_filter))
 
 
 def get_child_logger(parent: str, suffix: str) -> _core.Logger:
@@ -1129,16 +1347,41 @@ def get_child_logger(parent: str, suffix: str) -> _core.Logger:
         entry = _REGISTRY.get(parent)
         existing_child = _REGISTRY.get(child)
     if existing_child is not None:
-        return existing_child.logger
+        if entry is not None:
+            # 与首次创建共用 child 锁，避免并发补拷贝时把同一过滤器添加两次.
+            with _build_lock(child):
+                with _LOCK:
+                    current_parent = _REGISTRY.get(parent)
+                    current_child = _REGISTRY.get(child)
+                    if current_child is not None:
+                        _FILTER_PENDING.add(child)
+                try:
+                    if current_parent is not None and current_child is not None:
+                        _copy_parent_filters(current_parent.logger, current_child.logger)
+                        return current_child.logger
+                    return existing_child.logger
+                finally:
+                    with _LOCK:
+                        _FILTER_PENDING.discard(child)
     if entry is None:
         return get_logger(child)
     config = entry.config.override(name=child)
-    logger = get_logger(child, config=config)
-    existing = {id(item) for item in logger.filters}
-    for record_filter in entry.logger.filters:
-        if id(record_filter) not in existing:
-            logger.add_filter(record_filter)
-    return logger
+    # child 必须在父过滤器复制完成后才对其它 get_logger 调用可见.
+    with _build_lock(child):
+        with _LOCK:
+            existing_child = _REGISTRY.get(child)
+            _FILTER_PENDING.add(child)
+        try:
+            if existing_child is not None:
+                if entry is not None:
+                    _copy_parent_filters(entry.logger, existing_child.logger)
+                return existing_child.logger
+            logger = get_logger(child, config=config)
+            _copy_parent_filters(entry.logger, logger)
+            return logger
+        finally:
+            with _LOCK:
+                _FILTER_PENDING.discard(child)
 
 
 def get_service_logger(
@@ -1169,7 +1412,7 @@ def get_service_logger(
     # 已初始化的服务直接返回, 不构造配置、不拿锁；
     # override 只在首次初始化时生效.
     entry = _REGISTRY.get(service)
-    if entry is not None:
+    if entry is not None and service not in _FILTER_PENDING:
         return entry.logger
     base = _DEFAULT_CONFIG
     if base is not None:
@@ -1190,7 +1433,7 @@ async def asetup_logging(config: LoggerConfig | None = None, *, force: bool = Fa
         config (LoggerConfig | None, optional): 默认日志配置.
         force (bool, optional): 是否先关停旧运行时再重建.
     """
-    await asyncio.to_thread(setup_logging, config, force=force)
+    await _offload_async_control(functools.partial(setup_logging, config, force=force))
 
 
 async def aget_logger(
@@ -1208,7 +1451,9 @@ async def aget_logger(
     Returns:
         _core.Logger: Logger 对象.
     """
-    return await asyncio.to_thread(get_logger, name, config=config, **overrides)
+    return await _offload_async_control(
+        functools.partial(get_logger, name, config=config, **overrides)
+    )
 
 
 async def aget_service_logger(
@@ -1227,7 +1472,9 @@ async def aget_service_logger(
     Returns:
         _core.Logger: Logger 对象.
     """
-    return await asyncio.to_thread(get_service_logger, service, config=config, **overrides)
+    return await _offload_async_control(
+        functools.partial(get_service_logger, service, config=config, **overrides)
+    )
 
 
 def get_handlers(
@@ -1334,7 +1581,9 @@ async def aflush(*, timeout: float | None = None) -> bool:
     Returns:
         bool: 全部运行时在预算内刷新成功为 True.
     """
-    return await asyncio.to_thread(flush, timeout=timeout)
+    return await _offload_async_control(
+        functools.partial(flush, timeout=timeout), timeout=timeout
+    )
 
 
 def shutdown(*, timeout: float | None = None) -> bool:
@@ -1362,7 +1611,8 @@ def shutdown(*, timeout: float | None = None) -> bool:
                 global _ARMED, _DEFAULT_CONFIG
                 entries = list(_REGISTRY.values())
                 _REGISTRY.clear()
-                _drop_global_path_owners_locked()
+                # 不提前摘路径：只有 writer 已停止的条目才在下面归还占用.
+                # 超时/中断的旧 writer 继续占路径，阻止新 Runtime 双写.
                 _FORK_CONFIGS.clear()
                 _FORK_FILTERS.clear()
                 _PRUNED_CONFIGS.clear()
@@ -1372,21 +1622,34 @@ def shutdown(*, timeout: float | None = None) -> bool:
             finally:
                 _end_lifecycle_locked()
 
-        targets = [entry.runtime for entry in entries] + _STOPPING
-        _STOPPING.clear()
-        failed, clean = _stop_runtimes(targets, timeout)
-        if not failed:
+        target_entries = entries + list(_STOPPING_ENTRIES)
+        targets = [entry.runtime for entry in target_entries]
+        with _LOCK:
+            _STOPPING.clear()
+            _STOPPING_ENTRIES.clear()
+        try:
+            failed_entries, clean = _stop_entries_and_release_paths(
+                target_entries, timeout
+            )
+        except BaseException:
+            # stop 可能已被 KeyboardInterrupt/SystemExit 打断；无法确认哪些线程
+            # 已退出，因此保留全部目标及路径/锁，后续 shutdown/setup 可重试.
+            _STOPPING.extend(targets)
+            _STOPPING_ENTRIES.extend(target_entries)
+            raise
+        _STOPPING.extend(entry.runtime for entry in failed_entries)
+        _STOPPING_ENTRIES.extend(failed_entries)
+        if not failed_entries:
             # 显式 Runtime 可能仍持有同一批路径的跨进程锁，不能一起放掉.
             _release_global_instance_locks()
         else:
-            _STOPPING.extend(failed)
             logger.warning(
-                "some runtimes did not stop within the timeout; instance locks are kept "
-                "until process exit (the kernel releases them then)",
+                "some runtimes did not stop within the timeout; paths and instance locks "
+                "are kept until a later shutdown or process exit"
             )
         # clean=False 表示线程已停但最终 flush/close 失败；关停必须如实报告，不能只
         # 看“线程有没有退出”.
-        return not failed and clean
+        return not failed_entries and clean
 
 
 async def ashutdown(*, timeout: float | None = None) -> bool:
@@ -1398,7 +1661,9 @@ async def ashutdown(*, timeout: float | None = None) -> bool:
     Returns:
         bool: 全部运行时干净关停为 True.
     """
-    return await asyncio.to_thread(shutdown, timeout=timeout)
+    return await _offload_async_control(
+        functools.partial(shutdown, timeout=timeout), timeout=timeout
+    )
 
 
 def loggers(*, include_runtimes: bool = False) -> tuple[_core.Logger, ...]:
@@ -1484,7 +1749,7 @@ def prune_idle_loggers(
                     continue
                 if now - changed < idle_seconds or now - born < min_age_seconds:
                     continue
-            if entry.runtime.pending or not entry.runtime.alive:
+            if entry.runtime.pending:
                 continue
             candidates.append((name, entry))
 
@@ -1515,26 +1780,32 @@ def prune_idle_loggers(
                 if sys.getrefcount(entry.logger) > 2:
                     _REGISTRY[name] = entry
                     continue
-            failed, _clean = _stop_runtimes([entry.runtime], remaining)
-            if failed:
-                # 没停干净：放回注册表，避免留下无人管理却仍占路径的运行时.
+            try:
+                failed, _clean = _stop_runtimes([entry.runtime], remaining)
+                if failed:
+                    # 没停干净：放回注册表，避免留下无人管理却仍占路径的运行时.
+                    with _LOCK:
+                        _REGISTRY[name] = entry
+                    continue
+                config = entry.config
+                if config.instance_lock:
+                    lock_leases = entry.lock_leases
+                    with _LOCK:
+                        _GLOBAL_LOCK_LEASES.difference_update(lock_leases)
+                    for lease in lock_leases:
+                        release_instance_lock(lease)
+                with _LOCK:
+                    _release_paths_locked(name, config, owner=entry.owner or name)
+                    _IDLE_STATS.pop(name, None)
+                    _PRUNED_CONFIGS[name] = config
+                    while len(_PRUNED_CONFIGS) > _MAX_PRUNED_CONFIGS:
+                        _PRUNED_CONFIGS.pop(next(iter(_PRUNED_CONFIGS)))
+            except BaseException:
+                # stop 或 stop 后的锁/路径清理被中断时，条目必须回到注册表；
+                # 后续 prune/shutdown 才能重试并归还资源.
                 with _LOCK:
                     _REGISTRY[name] = entry
-                continue
-            config = entry.config
-            if config.instance_lock:
-                lock_paths = _config_lock_paths(name, config)
-                with _LOCK:
-                    for path in lock_paths:
-                        _GLOBAL_LOCK_PATHS.discard(path)
-                for path in lock_paths:
-                    release_instance_lock(path)
-            with _LOCK:
-                _release_paths_locked(name, config)
-                _IDLE_STATS.pop(name, None)
-                _PRUNED_CONFIGS[name] = config
-                while len(_PRUNED_CONFIGS) > _MAX_PRUNED_CONFIGS:
-                    _PRUNED_CONFIGS.pop(next(iter(_PRUNED_CONFIGS)))
+                raise
             removed.append(name)
         return tuple(removed)
 
@@ -1654,7 +1925,7 @@ def _build_entry(
         isolate_python_sinks=config.isolate_python_sinks,
         max_queued_bytes=config.max_queued_bytes,
         rate_limit=config.rate_limit,
-        async_runner=async_runner or _offload_async_log,
+        async_runner=async_runner or _dispatch_async,
     )
     # 也登记到协议层的弱集合：runtime 在发布进注册表之前，或 force 重建清空注册表
     # 之后仍可能被在途配置线程持有；handler.addFilter 必须能刷新到它们.
@@ -1668,6 +1939,35 @@ def _build_entry(
         json=config.json,
     )
     return _Entry(facade, runtime, config)
+
+
+def _stop_entries_and_release_paths(
+    entries: list[_Entry], timeout: float | None
+) -> tuple[list[_Entry], bool]:
+    """停止一批全局条目，并只归还已确认停止的路径占用.
+
+    参数：`entries` 是本次关停的全局条目；`timeout` 是共用总预算.
+    返回：仍存活的条目与是否全部干净关停.
+    原因：路径必须在 writer 退出后才能复用；批量关停中某个条目失败时，
+    不能把其他失败条目的占用也提前摘掉.
+    """
+    failed_runtimes, clean = _stop_runtimes(
+        [entry.runtime for entry in entries], timeout
+    )
+    failed_ids = {id(runtime) for runtime in failed_runtimes}
+    with _LOCK:
+        for entry in entries:
+            if id(entry.runtime) in failed_ids:
+                continue
+            _release_paths_locked(
+                entry.logger.name,
+                entry.config,
+                owner=entry.owner or entry.logger.name,
+            )
+    failed_entries = [
+        entry for entry in entries if id(entry.runtime) in failed_ids
+    ]
+    return failed_entries, clean
 
 
 def _stop_runtimes(runtimes: list[_core.Runtime], timeout: float | None) -> tuple[list[_core.Runtime], bool]:
@@ -1715,12 +2015,21 @@ def _retry_stopping_locked() -> None:
         RuntimeError: 仍有旧运行时未退出.
     """
     if not _STOPPING:
+        _STOPPING_ENTRIES.clear()
         return
-    failed, _clean = _stop_runtimes(list(_STOPPING), None)
-    _STOPPING[:] = failed
-    if failed:
+    entries = list(_STOPPING_ENTRIES)
+    if entries:
+        failed_entries, _clean = _stop_entries_and_release_paths(entries, None)
+        _STOPPING[:] = [entry.runtime for entry in failed_entries]
+        _STOPPING_ENTRIES[:] = failed_entries
+    else:
+        # 兼容内部状态只有 runtime 的旧调用；没有条目元数据时无法精确归还路径，
+        # 但跨进程锁仍可在所有 writer 退出后统一释放.
+        failed, _clean = _stop_runtimes(list(_STOPPING), None)
+        _STOPPING[:] = failed
+    if _STOPPING:
         raise RuntimeError(
-            f"the previous shutdown left {len(failed)} runtime(s) running past the timeout; "
+            f"the previous shutdown left {len(_STOPPING)} runtime(s) running past the timeout; "
             "continuing would let two writer threads write the same log; "
             "unblock the output target first",
         )
@@ -1757,6 +2066,21 @@ def _reset_explicit_runtimes_after_fork() -> None:
         return
 
 
+def _fork_configs_snapshot() -> dict[str, LoggerConfig]:
+    """返回子进程应继承的按名配置快照.
+
+    活跃注册表条目优先于已 prune 的配置记忆；两者都要保留，否则子进程重建
+    同名 logger 时会悄悄退回默认输出目标. `instance_lock` 必须原样保留：
+    子进程关闭继承 fd 后应重新抢锁，不能静默放弃跨进程互斥.
+    """
+    with _LOCK:
+        configs = dict(_PRUNED_CONFIGS)
+        configs.update(
+            (name, entry.config) for name, entry in _REGISTRY.items()
+        )
+        return configs
+
+
 def _reset_after_fork() -> None:
     """Fork 之后在子进程里丢弃继承来的运行时.
 
@@ -1765,12 +2089,15 @@ def _reset_after_fork() -> None:
     """
     global _LIFECYCLE_LOCK, _LOCK, _BUILD_COND, _INFLIGHT_BUILDS, _EXCLUSIVE, _ARMED
     global _REBUILDING, _ASYNC_EXECUTOR, _ASYNC_EXECUTOR_LOCK, _FORK_CONFIGS, _FORK_FILTERS
-    global _many_loggers_warned
+    global _ASYNC_CONTROL_EXECUTOR, _ASYNC_CONTROL_EXECUTOR_LOCK, _many_loggers_warned
     # 父进程的 executor 线程不会复制到子进程；丢弃引用，子进程按需新建.
     _ASYNC_EXECUTOR = None
+    _ASYNC_CONTROL_EXECUTOR = None
     # 父进程 fork 时如果别的线程正持有这些锁/信号量，子进程会继承一个永远解不开的
     # 对象；子进程只有当前线程，全部换成新实例.
     _ASYNC_EXECUTOR_LOCK = threading.Lock()
+    _ASYNC_CONTROL_EXECUTOR_LOCK = threading.Lock()
+    _FILTER_PENDING.clear()
     _protocol.reset_after_fork()
     _sink.reset_after_fork()
     # gzip 压缩在 fork 子进程里禁用 rayon 并行：父进程的全局线程池不会被复制.
@@ -1786,17 +2113,9 @@ def _reset_after_fork() -> None:
     _REBUILDING = False
     _BUILD_LOCKS.clear()
     inherited = list(_REGISTRY.values())
-    # 记住父进程为每个名字选定的配置. 子进程要重建 runtime，但不能换成另一套
-    # 目录/级别；单实例锁属于父进程的打开文件描述，子进程重建时必须关掉，
-    # 否则会把自己的日志锁在门外.
-    _FORK_CONFIGS = {
-        name: (
-            entry.config
-            if not entry.config.instance_lock
-            else entry.config.override(instance_lock=False)
-        )
-        for name, entry in _REGISTRY.items()
-    }
+    # 记住父进程为每个名字选定的配置，包括已 prune 的条目. 子进程要重建 runtime，
+    # 但不能换成另一套目录/级别；单实例锁句柄会在下面关闭，重建时按原配置重新抢锁.
+    _FORK_CONFIGS = _fork_configs_snapshot()
     _ARMED = _DEFAULT_CONFIG is not None or bool(_FORK_CONFIGS)
     _FORK_FILTERS = {}
     for name, entry in _REGISTRY.items():
@@ -1805,13 +2124,14 @@ def _reset_after_fork() -> None:
             _FORK_FILTERS[name] = tuple(inherited_filters)
     _REGISTRY.clear()
     _clear_path_owners_locked()
-    _GLOBAL_LOCK_PATHS.clear()
+    _GLOBAL_LOCK_LEASES.clear()
     _PRUNED_CONFIGS.clear()
     _IDLE_STATS.clear()
     _many_loggers_warned = False
     _reset_explicit_runtimes_after_fork()
     stopping = list(_STOPPING)
     _STOPPING.clear()
+    _STOPPING_ENTRIES.clear()
     for entry in inherited:
         entry.runtime.discard_after_fork()
     for runtime in stopping:

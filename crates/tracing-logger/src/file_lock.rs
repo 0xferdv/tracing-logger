@@ -33,6 +33,7 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// 阻塞的跨进程排他锁.
 ///
@@ -70,6 +71,22 @@ impl SharedFileLock {
         Ok(Self { file })
     }
 
+    /// 用已打开的文件句柄创建锁，供压缩临时文件持有租约.
+    ///
+    /// 参数：`file` 是调用方已创建的普通文件.
+    /// 返回：绑定该文件的锁对象，不立即加锁.
+    /// 错误：克隆句柄失败.
+    #[cfg(any(
+        feature = "compression-gzip",
+        feature = "compression-zstd",
+        feature = "compression-lz4"
+    ))]
+    pub(crate) fn from_file(file: &File) -> io::Result<Self> {
+        Ok(Self {
+            file: file.try_clone()?,
+        })
+    }
+
     /// 打开一个已存在的文件作为锁，不创建、不写入.
     ///
     /// 参数：`path` 是已有的归档或日志文件.
@@ -93,59 +110,24 @@ impl SharedFileLock {
     ///
     /// 错误：系统调用失败（磁盘错误、权限变化等）.
     pub fn acquire(&self) -> io::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            loop {
-                // SAFETY：fd 来自仍存活的 File；flock 只操作该打开文件描述.
-                let rc = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX) };
-                if rc == 0 {
-                    return Ok(());
-                }
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(error);
+        self.acquire_with_warning(|_| {})
+    }
+
+    /// 阻塞获取排他锁，并在持续等待时通知调用方.
+    ///
+    /// 参数：`on_wait` 接收本次等待的累计时长.
+    /// 返回：拿到锁时为 `Ok(())`.
+    /// 错误：系统调用失败.
+    /// 原因：轮询 `try_acquire` 让等待可观测，且避免把告警放在返回之后.
+    pub fn acquire_with_warning(&self, mut on_wait: impl FnMut(Duration)) -> io::Result<()> {
+        let started = Instant::now();
+        loop {
+            if self.try_acquire()? {
+                on_wait(started.elapsed());
+                return Ok(());
             }
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Foundation::{FALSE, HANDLE};
-            use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
-            use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
-            // SAFETY：OVERLAPPED 是 POD；回调只读取字段，不持有指针.
-            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-            overlapped.Anonymous = OVERLAPPED_0 {
-                Anonymous: OVERLAPPED_0_0 {
-                    Offset: 0,
-                    OffsetHigh: 0,
-                },
-            };
-            // SAFETY：句柄来自仍存活的 File；overlapped 在调用期间有效.
-            let ok = unsafe {
-                LockFileEx(
-                    self.file.as_raw_handle() as HANDLE,
-                    LOCKFILE_EXCLUSIVE_LOCK,
-                    0,
-                    1,
-                    0,
-                    &mut overlapped,
-                )
-            };
-            if ok == FALSE {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            // 其他平台没有跨进程文件锁；返回明确错误，由调用方按写入失败处理.
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "cross-process file locking is not supported on this platform",
-            ))
+            on_wait(started.elapsed());
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 
@@ -170,6 +152,7 @@ impl SharedFileLock {
                 match error.kind() {
                     io::ErrorKind::WouldBlock => return Ok(false),
                     io::ErrorKind::Interrupted => continue,
+                    _ if error.raw_os_error() == Some(libc::EACCES) => return Ok(false),
                     _ => return Err(error),
                 }
             }
@@ -267,6 +250,19 @@ pub struct CoordinationGuard<'a> {
 }
 
 impl<'a> CoordinationGuard<'a> {
+    /// 获取锁并返回守卫，同时在持续等待时通知调用方.
+    ///
+    /// 参数：`lock` 是已打开的协调锁；`on_wait` 接收累计等待时长.
+    /// 返回：拿到锁后的守卫.
+    /// 错误：系统调用失败.
+    pub fn acquire_with_warning(
+        lock: &'a SharedFileLock,
+        mut on_wait: impl FnMut(Duration),
+    ) -> io::Result<Self> {
+        lock.acquire_with_warning(&mut on_wait)?;
+        Ok(Self { lock })
+    }
+
     /// 获取锁并返回守卫.
     pub fn acquire(lock: &'a SharedFileLock) -> io::Result<Self> {
         lock.acquire()?;

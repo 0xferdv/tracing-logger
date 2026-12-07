@@ -430,6 +430,8 @@ impl Record {
 mod tests {
     use super::*;
 
+    // Miri 隔离模式不提供真实时钟，带时间戳的用例留在普通测试中.
+    #[cfg(not(miri))]
     #[test]
     fn new_with_target_sets_message_and_target() {
         let target: Arc<str> = Arc::from("svc");
@@ -451,6 +453,8 @@ mod tests {
         assert_eq!(&*first, LITERAL);
     }
 
+    // 夹具需要 400 个进程生命周期字符串，刻意泄漏；Miri 的泄漏检查不适用于该用例.
+    #[cfg(not(miri))]
     #[test]
     fn intern_static_cycles_past_local_slots_without_wrong_reuse() {
         // 400 > LOCAL_STATIC_SLOTS，必然发生直接映射冲突；

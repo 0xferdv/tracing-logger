@@ -55,6 +55,105 @@ def _collect_lines(directory: Path, stem: str) -> list[str]:
     return lines
 
 
+def test_fallback_rotation_flush_failure_is_propagated(tmp_path, monkeypatch):
+    path = tmp_path / "flush-rollover.log"
+    sink = tl.FileSink(path, color=True, rotation=tl.SizeRotation(max_bytes=8, keep=2))
+    sink.write("before")
+    impl = sink._impl
+    original_stream = impl._stream
+
+    class FailingFlush:
+        def __getattr__(self, name):
+            return getattr(original_stream, name)
+
+        def flush(self):
+            raise OSError("injected rotation flush failure")
+
+    impl._stream = FailingFlush()
+    try:
+        with pytest.raises(OSError, match="injected rotation flush"):
+            impl.write("x" * 20)
+        assert impl.rollover_count == 0
+        assert impl._stream is not None
+    finally:
+        current = impl._stream
+        if current is not None and current is not original_stream:
+            current.close()
+        impl._stream = None
+
+
+def test_fallback_close_propagates_fsync_failure(tmp_path, monkeypatch):
+    sink = tl.FileSink(tmp_path / "fsync.log", color=True, sync_on_flush=True)
+    sink.write("payload")
+    sink._impl._stream.flush()
+
+    def fail_fsync(fd):
+        raise OSError("injected fsync failure")
+
+    monkeypatch.setattr("tracing_logger.sink.os.fsync", fail_fsync)
+    try:
+        with pytest.raises(OSError, match="injected fsync"):
+            sink.close()
+    finally:
+        # 内部 close 已关闭流，仅清理资源；不能再次调用会注入失败的 flush.
+        sink._impl._join_compression()
+
+
+def test_fallback_compression_permit_precedes_thread_start(tmp_path, monkeypatch):
+    import importlib
+
+    sink_module = importlib.import_module("tracing_logger.sink")
+    events = []
+
+    class Permit:
+        def acquire(self, blocking=False):
+            events.append("permit")
+            return True
+
+        def release(self):
+            events.append("release")
+
+    real_thread = sink_module.threading.Thread
+
+    class CheckedThread(real_thread):
+        def start(self):
+            assert events == ["permit"]
+            events.append("start")
+            raise RuntimeError("force synchronous fallback")
+
+    monkeypatch.setattr(sink_module, "_COMPRESSION_SEMAPHORE", Permit())
+    monkeypatch.setattr(sink_module.threading, "Thread", CheckedThread)
+    sink = tl.FileSink(
+        tmp_path / "permit.log", color=True,
+        rotation=tl.SizeRotation(max_bytes=1, keep=2), compression="gzip",
+    )
+    try:
+        sink.write("payload")
+        sink.write("trigger rotation")
+        assert events == ["permit", "start", "release"]
+    finally:
+        sink.close()
+
+
+def test_fallback_stateful_encoding_recounts_bom_after_rotation(tmp_path):
+    path = tmp_path / "utf16.log"
+    sink = tl.FileSink(
+        path, color=True, encoding="utf-16",
+        rotation=tl.SizeRotation(max_bytes=16, keep=20),
+    )
+    lines = [f"line-{index}" for index in range(12)]
+    try:
+        for line in lines:
+            sink.write(line)
+    finally:
+        sink.close()
+    # 每份新归档都必须有独立 BOM，且不能因沿用旧编码器尺寸而漏写/重复.
+    for archive in sorted(tmp_path.glob("utf16.log*")):
+        assert archive.read_bytes().startswith((b"\xff\xfe", b"\xfe\xff"))
+    assert sorted(line for archive in tmp_path.glob("utf16.log*")
+                  for line in archive.read_text(encoding="utf-16").splitlines()) == sorted(lines)
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_size_rotation_conserves_every_record(tmp_path, backend):
     """轮转不得丢行：活动文件 + 归档的行集合必须与写入完全一致."""

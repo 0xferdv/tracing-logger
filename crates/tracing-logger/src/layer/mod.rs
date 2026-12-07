@@ -13,6 +13,7 @@
 //!   不会丢事件，但会在调用线程上阻塞. 异步运行时应按吞吐配置队列容量.
 
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -44,54 +45,117 @@ impl Drop for LayerGuard {
     }
 }
 
+/// 前缀路由节点.
+///
+/// 按 UTF-8 字节建 trie，查找成本只与 target 长度有关，不再随路由条数线性增长.
+#[derive(Default)]
+struct RouteNode {
+    /// 恰好以前缀结尾的 logger.
+    logger: Option<Arc<Logger>>,
+    /// 下一字节对应的子树.
+    children: HashMap<u8, RouteNode>,
+}
+
+impl RouteNode {
+    /// 插入一条前缀路由.
+    ///
+    /// 参数：`prefix` 是路由键；`logger` 是对应 logger.
+    /// 返回值：无；相同键由调用方先更新 `routes`，这里只重建索引.
+    fn insert(&mut self, prefix: &str, logger: Arc<Logger>) {
+        let mut node = self;
+        for byte in prefix.bytes() {
+            node = node.children.entry(byte).or_default();
+        }
+        node.logger = Some(logger);
+    }
+}
+
 /// 路由表.
 ///
-/// `routes` 按 target 长度降序排列，保证 `a.b` 比 `a` 先匹配；
-/// 匹配要求 target 等于前缀，
-/// 或剩余部分以 `.`/`::`/`/` 开头，避免 `app` 误匹配 `application`.
+/// `exact` 处理精确 target 的 O(1) 查找；其余目标走前缀 trie，按最长前缀匹配.
+/// 匹配要求 target 等于前缀，或剩余部分以 `.`/`::`/`/` 开头，避免 `app` 误匹配
+/// `application`.
 #[derive(Default)]
 struct RouteTable {
-    /// 按 key 长度降序，保证更具体的前缀优先匹配.
+    /// 保留插入顺序的路由列表，供更新与控制路径使用.
     routes: Vec<(String, Arc<Logger>)>,
+    /// 精确 target 索引.
+    exact: HashMap<String, Arc<Logger>>,
+    /// 最长前缀索引.
+    prefix_root: RouteNode,
+    /// 无路由命中时使用的 logger.
     fallback: Option<Arc<Logger>>,
 }
 
 impl RouteTable {
+    /// 从路由列表与 fallback 重建索引.
+    ///
+    /// 参数：`routes` 是路由列表；`fallback` 是兜底 logger.
+    /// 返回值：可直接发布的不可变路由快照.
+    fn new(routes: Vec<(String, Arc<Logger>)>, fallback: Option<Arc<Logger>>) -> Self {
+        let mut exact = HashMap::with_capacity(routes.len());
+        let mut prefix_root = RouteNode::default();
+        for (prefix, logger) in &routes {
+            exact.insert(prefix.clone(), Arc::clone(logger));
+            prefix_root.insert(prefix, Arc::clone(logger));
+        }
+        Self {
+            routes,
+            exact,
+            prefix_root,
+            fallback,
+        }
+    }
+
     /// 按最长前缀查找目标 logger.
     ///
     /// 参数：`target` 是 tracing 事件的 target.
-    /// 返回值：命中的 logger；
-    /// 没有路由命中时返回 fallback.
+    /// 返回值：命中的 logger；没有路由命中时返回 fallback.
     /// 匹配规则：完全相等，或剩余部分以 `.`/`::`/`/` 开头，避免 `app` 误匹配
     /// `application`.
     fn find(&self, target: &str) -> Option<Arc<Logger>> {
-        for (prefix, logger) in &self.routes {
-            let matches = target == prefix
-                || target.strip_prefix(prefix).is_some_and(|rest| {
-                    rest.starts_with('.') || rest.starts_with("::") || rest.starts_with('/')
-                });
-            if matches {
-                return Some(Arc::clone(logger));
+        if let Some(logger) = self.exact.get(target) {
+            return Some(Arc::clone(logger));
+        }
+        let bytes = target.as_bytes();
+        let mut node = &self.prefix_root;
+        let mut best = None;
+        let mut depth = 0usize;
+        for byte in bytes {
+            let Some(next) = node.children.get(byte) else {
+                break;
+            };
+            node = next;
+            depth += 1;
+            if let Some(logger) = &node.logger {
+                let boundary = depth == bytes.len()
+                    || matches!(bytes[depth], b'.' | b'/')
+                    || (bytes[depth] == b':' && bytes.get(depth + 1) == Some(&b':'));
+                if boundary {
+                    best = Some(logger);
+                }
             }
         }
-        self.fallback.as_ref().map(Arc::clone)
+        best.map(Arc::clone)
+            .or_else(|| self.fallback.as_ref().map(Arc::clone))
     }
 
     /// 收集路由表中所有 logger（按指针去重）.
     ///
     /// 返回值：`flush_all`/`close_all` 需要遍历的去重 logger 列表.
+    /// 原因：用指针 `HashSet` 去重，控制路径从 O(R²) 降为 O(R).
     fn loggers(&self) -> Vec<Arc<Logger>> {
-        let mut loggers = Vec::new();
+        let mut seen =
+            HashSet::with_capacity(self.routes.len() + usize::from(self.fallback.is_some()));
+        let mut loggers =
+            Vec::with_capacity(self.routes.len() + usize::from(self.fallback.is_some()));
         for (_, logger) in &self.routes {
-            if !loggers.iter().any(|existing| Arc::ptr_eq(existing, logger)) {
+            if seen.insert(Arc::as_ptr(logger)) {
                 loggers.push(Arc::clone(logger));
             }
         }
         if let Some(fallback) = &self.fallback {
-            if !loggers
-                .iter()
-                .any(|existing| Arc::ptr_eq(existing, fallback))
-            {
+            if seen.insert(Arc::as_ptr(fallback)) {
                 loggers.push(Arc::clone(fallback));
             }
         }
@@ -179,12 +243,10 @@ impl TracingLayerBuilder {
     pub fn build(self) -> TracingLayer {
         let mut routes = self.routes;
         routes.sort_by_key(|entry| std::cmp::Reverse(entry.0.len()));
+        let table = RouteTable::new(routes, self.fallback);
         TracingLayer {
             inner: Arc::new(LayerInner {
-                routes: ArcSwap::from_pointee(RouteTable {
-                    routes,
-                    fallback: self.fallback,
-                }),
+                routes: ArcSwap::from_pointee(table),
                 max_level: self.max_level,
                 include_target: self.include_target,
                 include_fields: self.include_fields,
@@ -255,10 +317,7 @@ impl TracingLayer {
                 routes.push((target.clone(), Arc::clone(&logger)));
             }
             routes.sort_by_key(|entry| std::cmp::Reverse(entry.0.len()));
-            Arc::new(RouteTable {
-                routes,
-                fallback: current.fallback.clone(),
-            })
+            Arc::new(RouteTable::new(routes, current.fallback.clone()))
         });
     }
 
@@ -273,22 +332,16 @@ impl TracingLayer {
                 .filter(|(key, _)| key != target)
                 .cloned()
                 .collect();
-            Arc::new(RouteTable {
-                routes,
-                fallback: current.fallback.clone(),
-            })
+            Arc::new(RouteTable::new(routes, current.fallback.clone()))
         });
     }
 
     /// 设置或清除兜底 logger；
     /// `None` 表示未匹配事件直接丢弃.
     pub fn set_fallback(&self, logger: Option<Arc<Logger>>) {
-        self.inner.routes.rcu(|current| {
-            Arc::new(RouteTable {
-                routes: current.routes.clone(),
-                fallback: logger.clone(),
-            })
-        });
+        self.inner
+            .routes
+            .rcu(|current| Arc::new(RouteTable::new(current.routes.clone(), logger.clone())));
     }
 
     /// 调整 layer 级别上限；
@@ -350,7 +403,8 @@ impl TracingLayer {
     {
         self.inner.stats.seen.fetch_add(1, Ordering::Relaxed);
         if !self.accepts(event.metadata()) {
-            self.inner.stats.filtered.fetch_add(1, Ordering::Relaxed);
+            // 级别可能在 enabled 之后、on_event 之前变化；此时仍要拒绝，
+            // 但 filtered 已由 enabled 记账，避免同一事件重复计数.
             return;
         }
         let target = event.metadata().target();
@@ -382,10 +436,19 @@ impl TracingLayer {
             }
         }
         let message = visitor.message.unwrap_or_default();
-        let text = self.render(level, target, &message, &visitor.fields, &span_names);
+        // target 与消息/字段使用同一转义规则；同一份转义结果同时用于文本和 metadata，
+        // 避免下游 sink 从 metadata 重新注入控制字符.
+        let escaped_target = escape_text(target);
+        let text = self.render(
+            level,
+            &escaped_target,
+            &message,
+            &visitor.fields,
+            &span_names,
+        );
         // 直接带 target 构造，避免先分配空 target 再覆盖；
         // tracing 事件高频，和 Logger::log 走同一条零冗余路径.
-        let mut record = Record::new_with_target(level, Arc::from(text), intern_static(target));
+        let mut record = Record::new_with_target(level, Arc::from(text), Arc::from(escaped_target));
         if let Some(module_path) = event.metadata().module_path() {
             record.metadata.module_path = Some(intern_static(module_path));
         }
@@ -415,7 +478,7 @@ impl TracingLayer {
     /// 拼出最终的文本行；
     /// 字段与 span 名都做控制字符转义.
     ///
-    /// 参数：`level` 是映射后的核心级别；`target` 是 tracing target；`message` 是事件消息；
+    /// 参数：`level` 是映射后的核心级别；`target` 是已转义的 tracing target；`message` 是事件消息；
     /// `fields` 是事件字段；
     /// `spans` 是 span 链.
     /// 返回值：可直接入队的单行文本.
@@ -443,7 +506,7 @@ impl TracingLayer {
         if self.inner.include_fields {
             for (key, value) in fields {
                 text.push(' ');
-                text.push_str(key);
+                push_escaped(&mut text, key);
                 text.push('=');
                 match value {
                     FieldValue::Str(value) => push_escaped(&mut text, value),
@@ -484,7 +547,16 @@ where
     /// layer 级过滤；
     /// 与 `TracingLayer::accepts` 使用同一套门限.
     fn enabled(&self, metadata: &TracingMetadata<'_>, _ctx: Context<'_, S>) -> bool {
-        self.accepts(metadata)
+        if self.accepts(metadata) {
+            true
+        } else if metadata.is_event() {
+            // 级别过滤发生在 enabled，on_event 不会收到被过滤事件；
+            // span 也会经过 enabled，但 filtered 的公共语义只统计事件.
+            self.inner.stats.filtered.fetch_add(1, Ordering::Relaxed);
+            false
+        } else {
+            true
+        }
     }
 
     /// 事件入口：递归保护 + panic 隔离.
@@ -583,6 +655,16 @@ fn push_escaped(output: &mut String, value: &str) {
             other => output.push(other),
         }
     }
+}
+
+/// 返回按注入防护规则转义后的独立文本.
+///
+/// 参数：`value` 是 tracing target 等需要同时写入消息和 metadata 的原始文本.
+/// 返回值：CR/LF/ESC/C0/C1 已转义的新字符串.
+fn escape_text(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    push_escaped(&mut output, value);
+    output
 }
 
 /// tracing 事件访问器：提取 `message` 与结构化字段.

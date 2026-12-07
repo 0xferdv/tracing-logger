@@ -69,7 +69,10 @@ fn compression_roundtrips_for_every_codec() {
         let archive = codec.compress_file(&source).expect("compress");
         assert!(!source.exists(), "plain archive must be removed");
         assert!(archive.exists(), "compressed archive must exist");
-        assert_eq!(decode(codec, &fs::read(&archive).unwrap()), payload);
+        assert_eq!(
+            decode(codec, &fs::read(&archive).expect("test operation failed")),
+            payload
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -108,16 +111,18 @@ fn composite_keep_orders_time_archives_by_logical_stamp() {
 
 #[test]
 fn build_selects_time_size_and_composite() {
-    assert!(build(None, 1, None, false, 3, None).unwrap().is_none());
-    match build(Some("H"), 1, None, false, 3, None).unwrap() {
+    assert!(build(None, 1, None, false, 3, None)
+        .expect("test operation failed")
+        .is_none());
+    match build(Some("H"), 1, None, false, 3, None).expect("test operation failed") {
         Some(Rotation::Time(_)) => {}
         other => panic!("expected time rotation, got {other:?}"),
     }
-    match build(None, 1, None, false, 3, Some(1024)).unwrap() {
+    match build(None, 1, None, false, 3, Some(1024)).expect("test operation failed") {
         Some(Rotation::Size(_)) => {}
         other => panic!("expected size rotation, got {other:?}"),
     }
-    match build(Some("D"), 1, None, false, 3, Some(1024)).unwrap() {
+    match build(Some("D"), 1, None, false, 3, Some(1024)).expect("test operation failed") {
         Some(Rotation::Composite { .. }) => {}
         other => panic!("expected composite rotation, got {other:?}"),
     }
@@ -151,6 +156,14 @@ fn invalid_size_rotation_and_empty_paths_are_rejected() {
         },
     );
     assert!(bad_keep.is_err());
+    assert!(FileSink::new(
+        dir.join("huge-buffer.log"),
+        FileSinkOptions {
+            buffer_size: usize::MAX,
+            ..Default::default()
+        },
+    )
+    .is_err());
     assert!(FileSink::new("", FileSinkOptions::default()).is_err());
     assert!(FileSink::new(
         dir.join("empty-break.log"),
@@ -179,19 +192,19 @@ fn rotation_rename_failure_keeps_writing_to_the_active_file() {
             ..Default::default()
         },
     )
-    .unwrap();
+    .expect("test operation failed");
     // 第一条写入活动文件；
     // 之后的目标 `.1` 被目录占住，rename 必然失败.
-    sink.write(&"a".repeat(100)).unwrap();
-    fs::create_dir_all(dir.join("app.log.1")).unwrap();
+    sink.write(&"a".repeat(100)).expect("test operation failed");
+    fs::create_dir_all(dir.join("app.log.1")).expect("test operation failed");
     for index in 0..5 {
         // 旧实现这里全部 Err（文件 sink 永久停写）；
         // 修复后必须继续写入当前文件.
         sink.write(&format!("blocked-{index}"))
             .expect("rotation failure must not stop logging");
     }
-    sink.flush().unwrap();
-    let text = fs::read_to_string(&path).unwrap();
+    sink.flush().expect("test operation failed");
+    let text = fs::read_to_string(&path).expect("test operation failed");
     assert_eq!(
         text.lines().count(),
         6,
@@ -203,18 +216,123 @@ fn rotation_rename_failure_keeps_writing_to_the_active_file() {
 }
 
 #[test]
+fn size_rotation_keep_releases_shifted_archive_locks() {
+    let dir = temp_dir("rotation-keep");
+    let path = dir.join("app.log");
+    let sink = FileSink::new(
+        path.clone(),
+        FileSinkOptions {
+            rotation: Some(Rotation::Size(SizeRotation {
+                max_bytes: 8,
+                keep: 3,
+            })),
+            flush_each: false,
+            line_break: Some("\n".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("test operation failed");
+
+    for _ in 0..10 {
+        sink.write("1234567890").expect("test operation failed");
+    }
+    sink.flush().expect("test operation failed");
+    sink.close();
+
+    let archive_count = fs::read_dir(&dir)
+        .expect("read temp dir")
+        .map(|entry| entry.expect("read dir entry").file_name())
+        .filter(|name| {
+            name.to_str().is_some_and(|name| {
+                name.strip_prefix("app.log.")
+                    .is_some_and(|suffix| suffix.parse::<u64>().is_ok())
+            })
+        })
+        .count();
+    assert!(
+        archive_count <= 3,
+        "keep=3 must remove shifted archives, found {archive_count}"
+    );
+    assert!(path.exists(), "active file must remain after rotation");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rotation_buffer_flush_preserves_the_existing_file_size() {
+    let dir = temp_dir("rotation-buffer-size");
+    let path = dir.join("app.log");
+    fs::write(&path, vec![b'x'; 700 * 1024]).expect("test operation failed");
+    let sink = FileSink::new(
+        path,
+        FileSinkOptions {
+            rotation: Some(Rotation::Size(SizeRotation {
+                max_bytes: 1024 * 1024,
+                keep: 3,
+            })),
+            flush_each: false,
+            line_break: Some("\n".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("test operation failed");
+    let line = "y".repeat(1024);
+    let texts: Vec<&str> = (0..600).map(|_| line.as_str()).collect();
+    sink.write_many(&texts).expect("test operation failed");
+    sink.flush().expect("test operation failed");
+    assert!(
+        sink.rollover_count() >= 1,
+        "intermediate buffer flushes must not reset the accumulated size"
+    );
+    sink.close();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn size_rotation_cleans_archives_outside_a_reduced_keep_window() {
+    let dir = temp_dir("rotation-keep-shrink");
+    let path = dir.join("app.log");
+    fs::write(&path, b"x").expect("test operation failed");
+    fs::write(dir.join("app.log.4"), b"stale").expect("test operation failed");
+    let sink = FileSink::new(
+        path.clone(),
+        FileSinkOptions {
+            rotation: Some(Rotation::Size(SizeRotation {
+                max_bytes: 8,
+                keep: 3,
+            })),
+            flush_each: true,
+            line_break: Some("\n".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("test operation failed");
+    sink.write("1234567890").expect("test operation failed");
+    assert_eq!(
+        sink.rollover_count(),
+        1,
+        "stale .4 must not block rotation: {:?}",
+        sink.take_warnings()
+    );
+    assert!(!dir.join("app.log.4").exists());
+    sink.close();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn rotation_names_and_shift_flags() {
     let dir = temp_dir("rotation");
     let path = dir.join("app.log");
-    let time =
-        Rotation::Time(TimeRotation::new("H", 1, None, false, 2, Some(1_700_000_000.0)).unwrap());
+    let time = Rotation::Time(
+        TimeRotation::new("H", 1, None, false, 2, Some(1_700_000_000.0))
+            .expect("test operation failed"),
+    );
     let steps = time.archive_steps(&path);
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].0, path);
     assert!(steps[0]
         .1
         .file_name()
-        .unwrap()
+        .expect("test operation failed")
         .to_string_lossy()
         .starts_with("app.log."));
     assert!(!time.shifts_archives());
@@ -224,7 +342,7 @@ fn rotation_names_and_shift_flags() {
         keep: 2,
     });
     assert!(size.shifts_archives());
-    fs::write(&path, b"payload").unwrap();
+    fs::write(&path, b"payload").expect("test operation failed");
     let steps = size.archive_steps(&path);
     assert!(steps.iter().any(|(source, _)| source == &path));
     let _ = fs::remove_dir_all(&dir);
@@ -241,14 +359,14 @@ fn sink_filters_levels() {
             ..Default::default()
         },
     )
-    .unwrap();
-    sink.write_at(20, "info").unwrap();
+    .expect("test operation failed");
+    sink.write_at(20, "info").expect("test operation failed");
     assert_eq!(sink.current_size(), 0);
     assert!(!dir.join("error.log").exists());
-    sink.write_at(40, "error").unwrap();
-    sink.flush().unwrap();
+    sink.write_at(40, "error").expect("test operation failed");
+    sink.flush().expect("test operation failed");
     assert_eq!(
-        fs::read_to_string(dir.join("error.log")).unwrap(),
+        fs::read_to_string(dir.join("error.log")).expect("test operation failed"),
         "error\n"
     );
     sink.close();
@@ -258,16 +376,24 @@ fn sink_filters_levels() {
 #[cfg(feature = "compression-gzip")]
 fn count_records(dir: &Path, prefix: &str, decoder: Compression) -> usize {
     let mut total = 0;
-    for entry in fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
+    for entry in fs::read_dir(dir).expect("test operation failed") {
+        let path = entry.expect("test operation failed").path();
+        let name = path
+            .file_name()
+            .expect("test operation failed")
+            .to_string_lossy()
+            .to_string();
         if !name.starts_with(prefix) {
             continue;
         }
         let text = if name.ends_with(".gz") {
-            String::from_utf8(decode(decoder, &fs::read(&path).unwrap())).unwrap()
+            String::from_utf8(decode(
+                decoder,
+                &fs::read(&path).expect("test operation failed"),
+            ))
+            .expect("test operation failed")
         } else {
-            fs::read_to_string(&path).unwrap()
+            fs::read_to_string(&path).expect("test operation failed")
         };
         total += text.lines().filter(|line| !line.is_empty()).count();
     }
@@ -295,12 +421,12 @@ fn sink_rotates_compresses_and_keeps_every_record() {
             ..Default::default()
         },
     )
-    .unwrap();
+    .expect("test operation failed");
     for index in 0..2000 {
         sink.write(&format!("record-{index:04} {}", "x".repeat(80)))
-            .unwrap();
+            .expect("test operation failed");
     }
-    sink.flush().unwrap();
+    sink.flush().expect("test operation failed");
     let warnings = sink.take_warnings();
     assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
     sink.close();
@@ -375,14 +501,18 @@ fn io_uring_backend_rotates_and_keeps_every_record() {
     sink.close();
 
     let mut total = 0usize;
-    for entry in fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_string_lossy().to_string();
+    for entry in fs::read_dir(&dir).expect("test operation failed") {
+        let path = entry.expect("test operation failed").path();
+        let name = path
+            .file_name()
+            .expect("test operation failed")
+            .to_string_lossy()
+            .to_string();
         if !path.is_file() || name.ends_with(".wlock") {
             continue;
         }
         total += fs::read_to_string(&path)
-            .unwrap()
+            .expect("test operation failed")
             .lines()
             .filter(|line| !line.is_empty())
             .count();
@@ -403,11 +533,12 @@ fn explicit_flush_can_fsync_when_durability_is_requested() {
             ..Default::default()
         },
     )
-    .unwrap();
-    sink.write_many(&["first", "second", "third"]).unwrap();
-    sink.flush().unwrap();
+    .expect("test operation failed");
+    sink.write_many(&["first", "second", "third"])
+        .expect("test operation failed");
+    sink.flush().expect("test operation failed");
     assert_eq!(
-        fs::read_to_string(dir.join("durable.log")).unwrap(),
+        fs::read_to_string(dir.join("durable.log")).expect("test operation failed"),
         "first\nsecond\nthird\n"
     );
     sink.close();
@@ -425,23 +556,23 @@ fn sink_is_safe_to_share_between_threads() {
             ..Default::default()
         },
     )
-    .unwrap();
+    .expect("test operation failed");
     let mut handles = Vec::new();
     for worker in 0..4 {
         let sink = sink.clone();
         handles.push(thread::spawn(move || {
             for index in 0..500 {
                 sink.write(&format!("worker-{worker} record-{index}"))
-                    .unwrap();
+                    .expect("test operation failed");
             }
         }));
     }
     for handle in handles {
-        handle.join().unwrap();
+        handle.join().expect("test operation failed");
     }
-    sink.flush().unwrap();
+    sink.flush().expect("test operation failed");
     sink.close();
-    let text = fs::read_to_string(dir.join("app.log")).unwrap();
+    let text = fs::read_to_string(dir.join("app.log")).expect("test operation failed");
     assert_eq!(text.lines().count(), 2000);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -453,9 +584,9 @@ fn symlink_log_path_requires_explicit_opt_in() {
 
     let dir = temp_dir("symlink");
     let target = dir.join("target.log");
-    fs::write(&target, b"existing\n").unwrap();
+    fs::write(&target, b"existing\n").expect("test operation failed");
     let link = dir.join("app.log");
-    symlink(&target, &link).unwrap();
+    symlink(&target, &link).expect("test operation failed");
 
     let sink = FileSink::new(
         link.clone(),
@@ -465,7 +596,7 @@ fn symlink_log_path_requires_explicit_opt_in() {
             ..Default::default()
         },
     )
-    .unwrap();
+    .expect("test operation failed");
     assert!(
         sink.write("must-not-follow").is_err(),
         "default sink must reject symlink targets"
@@ -480,10 +611,10 @@ fn symlink_log_path_requires_explicit_opt_in() {
             ..Default::default()
         },
     )
-    .unwrap();
-    allowed.write("followed").unwrap();
-    allowed.flush().unwrap();
-    let text = fs::read_to_string(&target).unwrap();
+    .expect("test operation failed");
+    allowed.write("followed").expect("test operation failed");
+    allowed.flush().expect("test operation failed");
+    let text = fs::read_to_string(&target).expect("test operation failed");
     assert!(text.contains("followed"), "{text}");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -506,11 +637,12 @@ fn io_backend_labels_and_buffered_fallback() {
             ..Default::default()
         },
     )
-    .unwrap();
-    sink.write("buffered backend").unwrap();
-    sink.flush().unwrap();
+    .expect("test operation failed");
+    sink.write("buffered backend")
+        .expect("test operation failed");
+    sink.flush().expect("test operation failed");
     assert!(fs::read_to_string(&path)
-        .unwrap()
+        .expect("test operation failed")
         .contains("buffered backend"));
 
     if !IoBackend::uring_supported() {

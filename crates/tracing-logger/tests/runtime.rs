@@ -17,17 +17,20 @@ struct CaptureSink {
 
 impl CaptureSink {
     fn count(&self) -> usize {
-        self.records.lock().unwrap().len()
+        self.records.lock().expect("test operation failed").len()
     }
 
     fn records(&self) -> Vec<Record> {
-        self.records.lock().unwrap().clone()
+        self.records.lock().expect("test operation failed").clone()
     }
 }
 
 impl Sink for CaptureSink {
     fn write(&self, record: &Record) -> Result<(), SinkError> {
-        self.records.lock().unwrap().push(record.clone());
+        self.records
+            .lock()
+            .expect("test operation failed")
+            .push(record.clone());
         Ok(())
     }
 
@@ -54,7 +57,10 @@ impl Sink for NoTimestampSink {
     }
 
     fn write(&self, record: &Record) -> Result<(), SinkError> {
-        self.records.lock().unwrap().push(record.clone());
+        self.records
+            .lock()
+            .expect("test operation failed")
+            .push(record.clone());
         Ok(())
     }
 }
@@ -63,6 +69,25 @@ struct FailSink;
 impl Sink for FailSink {
     fn write(&self, _record: &Record) -> Result<(), SinkError> {
         Err(SinkError::new("intentional failure"))
+    }
+}
+
+struct FailOnceSink {
+    calls: AtomicUsize,
+    seen: Mutex<Vec<String>>,
+}
+
+impl Sink for FailOnceSink {
+    fn write(&self, record: &Record) -> Result<(), SinkError> {
+        let call = self.calls.fetch_add(1, Ordering::Relaxed);
+        if call == 0 {
+            return Err(SinkError::new("fail first record"));
+        }
+        self.seen
+            .lock()
+            .expect("test operation failed")
+            .push(record.message.to_string());
+        Ok(())
     }
 }
 
@@ -85,6 +110,19 @@ impl Sink for SlowSink {
     }
 }
 
+struct BlockingSink {
+    started: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Sink for BlockingSink {
+    fn write(&self, _record: &Record) -> Result<(), SinkError> {
+        let _ = self.started.send(());
+        let _ = self.release.lock().expect("test operation failed").recv();
+        Ok(())
+    }
+}
+
 fn logger_with(sink: Arc<dyn Sink>, queue_size: usize) -> Logger {
     LoggerBuilder::new("test")
         .queue_size(queue_size)
@@ -100,7 +138,7 @@ fn logs_in_order_and_filters_levels() {
         .level(Level::Info)
         .add_sink(SinkConfig::new("capture", sink.clone()))
         .build()
-        .unwrap();
+        .expect("test operation failed");
     assert!(!logger.log(Level::Debug, "hidden"));
     assert!(logger.log(Level::Info, "first"));
     assert!(logger.log(Level::Error, "second"));
@@ -124,7 +162,7 @@ fn rate_limit_applies_backpressure_instead_of_dropping() {
         .rate_limit(1)
         .add_sink(SinkConfig::new("capture", sink.clone()))
         .build()
-        .unwrap();
+        .expect("test operation failed");
     assert!(logger.log(Level::Info, "first"));
     assert!(logger.log(Level::Info, "second"));
     assert!(logger.flush(Duration::from_secs(5)));
@@ -140,7 +178,7 @@ fn preformatted_block_larger_than_rate_limit_is_accepted() {
         .rate_limit(2)
         .add_sink(SinkConfig::new("capture", sink.clone()))
         .build()
-        .unwrap();
+        .expect("test operation failed");
     assert_eq!(
         logger.log_preformatted_block(Level::Info, "one\ntwo\nthree"),
         3
@@ -169,10 +207,10 @@ fn sink_opt_out_of_timestamp_skips_producer_clock() {
     let logger = LoggerBuilder::new("no-time")
         .add_sink(SinkConfig::new("text", sink.clone()))
         .build()
-        .unwrap();
+        .expect("test operation failed");
     assert!(logger.log(Level::Info, "text-only"));
     assert!(logger.flush(Duration::from_secs(5)));
-    let records = sink.records.lock().unwrap();
+    let records = sink.records.lock().expect("test operation failed");
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].metadata.timestamp, SystemTime::UNIX_EPOCH);
     drop(records);
@@ -207,13 +245,42 @@ fn close_drains_and_rejects_new_records() {
 }
 
 #[test]
+fn close_timeout_still_publishes_final_result_when_writer_exits() {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let logger = LoggerBuilder::new("close-timeout")
+        .queue_size(8)
+        .add_sink(SinkConfig::new(
+            "blocking",
+            Arc::new(BlockingSink {
+                started: started_tx,
+                release: std::sync::Mutex::new(release_rx),
+            }),
+        ))
+        .build()
+        .expect("test operation failed");
+    assert!(logger.log(Level::Info, "blocked"));
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("test operation failed");
+    assert!(!logger.close(Duration::ZERO));
+    release_tx.send(()).expect("test operation failed");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while logger.alive() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!logger.alive());
+    assert!(logger.flush(Duration::from_secs(5)));
+}
+
+#[test]
 fn full_queue_backpressures_without_losing_records() {
     let sink = Arc::new(CaptureSink::default());
     let logger = LoggerBuilder::new("test")
         .queue_size(1)
         .add_sink(SinkConfig::new("capture", sink.clone()))
         .build()
-        .unwrap();
+        .expect("test operation failed");
     for index in 0..200 {
         logger.log(Level::Info, format!("record-{index}"));
     }
@@ -231,7 +298,7 @@ fn slow_writer_backpressures_producers() {
         .queue_size(2)
         .add_sink(SinkConfig::new("slow", sink))
         .build()
-        .unwrap();
+        .expect("test operation failed");
     for index in 0..50 {
         assert!(logger.log(Level::Info, format!("record-{index}")));
     }
@@ -247,7 +314,7 @@ fn sink_errors_and_panics_are_isolated() {
         .add_sink(SinkConfig::new("panic", Arc::new(PanicSink)))
         .add_sink(SinkConfig::new("capture", capture.clone()))
         .build()
-        .unwrap();
+        .expect("test operation failed");
     assert!(logger.log(Level::Info, "one"));
     assert!(logger.flush(Duration::from_secs(5)));
     assert!(logger.alive());
@@ -259,12 +326,12 @@ fn sink_errors_and_panics_are_isolated() {
         .sinks
         .iter()
         .find(|sink| sink.name == "fail")
-        .unwrap();
+        .expect("test operation failed");
     let panics = snapshot
         .sinks
         .iter()
         .find(|sink| sink.name == "panic")
-        .unwrap();
+        .expect("test operation failed");
     assert!(fail.errors >= 1);
     assert!(panics.panics >= 1);
     assert!(logger.log(Level::Info, "two"));
@@ -274,6 +341,27 @@ fn sink_errors_and_panics_are_isolated() {
     let snapshot = logger.snapshot();
     assert_eq!(snapshot.queued_records, 0, "{snapshot:?}");
     assert_eq!(snapshot.queued_bytes, 0, "{snapshot:?}");
+}
+
+#[test]
+fn default_batch_write_continues_after_first_error() {
+    let sink = Arc::new(FailOnceSink {
+        calls: AtomicUsize::new(0),
+        seen: Mutex::new(Vec::new()),
+    });
+    let logger = logger_with(sink.clone(), 64);
+    let records = vec![
+        Record::new(Level::Info, "first"),
+        Record::new(Level::Info, "second"),
+    ];
+    assert_eq!(logger.log_many(records), 2);
+    assert!(logger.flush(Duration::from_secs(5)));
+    assert_eq!(sink.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        &*sink.seen.lock().expect("test operation failed"),
+        &["second".to_string()]
+    );
+    assert!(logger.close(Duration::from_secs(5)));
 }
 
 #[test]
@@ -290,7 +378,7 @@ fn concurrent_producers_preserve_all_records() {
         }));
     }
     for handle in handles {
-        handle.join().unwrap();
+        handle.join().expect("test operation failed");
     }
     assert!(logger.flush(Duration::from_secs(10)));
     assert_eq!(capture.count(), 2000);
@@ -322,11 +410,13 @@ fn adding_timestamp_sink_turns_capture_back_on() {
     let logger = LoggerBuilder::new("late-time")
         .add_sink(SinkConfig::new("text", text.clone()))
         .build()
-        .unwrap();
+        .expect("test operation failed");
     assert!(logger.log(Level::Info, "before"));
     assert!(logger.flush(Duration::from_secs(5)));
     assert_eq!(
-        text.records.lock().unwrap()[0].metadata.timestamp,
+        text.records.lock().expect("test operation failed")[0]
+            .metadata
+            .timestamp,
         SystemTime::UNIX_EPOCH
     );
 
@@ -341,6 +431,23 @@ fn adding_timestamp_sink_turns_capture_back_on() {
 }
 
 #[test]
+fn replacing_timestamp_sink_with_text_sink_disables_capture() {
+    let timed = Arc::new(CaptureSink::default());
+    let logger = logger_with(timed, 64);
+    let text = Arc::new(NoTimestampSink::default());
+    assert!(logger.set_sinks(vec![SinkConfig::new("text", text.clone())]));
+    assert!(logger.log(Level::Info, "text-only"));
+    assert!(logger.flush(Duration::from_secs(5)));
+    assert_eq!(
+        text.records.lock().expect("test operation failed")[0]
+            .metadata
+            .timestamp,
+        SystemTime::UNIX_EPOCH
+    );
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
 fn sink_level_ranges_split_streams() {
     let low = Arc::new(CaptureSink::default());
     let high = Arc::new(CaptureSink::default());
@@ -348,7 +455,7 @@ fn sink_level_ranges_split_streams() {
         .add_sink(SinkConfig::new("low", low.clone()).levels(None, Some(Level::Error)))
         .add_sink(SinkConfig::new("high", high.clone()).levels(Some(Level::Error), None))
         .build()
-        .unwrap();
+        .expect("test operation failed");
     logger.log(Level::Info, "info");
     logger.log(Level::Error, "error");
     logger.log(Level::Critical, "critical");
@@ -416,7 +523,7 @@ fn concurrent_add_sink_does_not_lose_updates() {
         }));
     }
     for handle in handles {
-        handle.join().unwrap();
+        handle.join().expect("test operation failed");
     }
     logger.log(Level::Info, "after-concurrent-add");
     assert!(logger.flush(Duration::from_secs(5)));
@@ -433,7 +540,7 @@ fn flush_from_the_writers_own_sink_returns_instead_of_deadlocking() {
     }
     impl Sink for SelfFlushingSink {
         fn write(&self, _record: &Record) -> Result<(), SinkError> {
-            let logger = self.logger.lock().unwrap().clone();
+            let logger = self.logger.lock().expect("test operation failed").clone();
             if let Some(logger) = logger {
                 // Must be rejected immediately (same writer); enqueueing would wait forever.
                 assert!(!logger.flush(Duration::from_secs(5)));
@@ -449,8 +556,8 @@ fn flush_from_the_writers_own_sink_returns_instead_of_deadlocking() {
         .queue_size(16)
         .add_sink(SinkConfig::new("self-flush", sink.clone()))
         .build()
-        .unwrap();
-    *sink.logger.lock().unwrap() = Some(logger.clone());
+        .expect("test operation failed");
+    *sink.logger.lock().expect("test operation failed") = Some(logger.clone());
     assert!(logger.log(Level::Info, "one"));
     assert!(logger.flush(Duration::from_secs(5)));
     assert!(logger.close(Duration::from_secs(5)));
@@ -463,7 +570,7 @@ fn logging_from_the_writers_own_sink_is_counted_as_reentrant() {
     }
     impl Sink for RecursiveSink {
         fn write(&self, _record: &Record) -> Result<(), SinkError> {
-            if let Some(logger) = self.logger.lock().unwrap().clone() {
+            if let Some(logger) = self.logger.lock().expect("test operation failed").clone() {
                 assert!(!logger.log(Level::Info, "nested"));
             }
             Ok(())
@@ -477,8 +584,8 @@ fn logging_from_the_writers_own_sink_is_counted_as_reentrant() {
         .queue_size(16)
         .add_sink(SinkConfig::new("recursive", sink.clone()))
         .build()
-        .unwrap();
-    *sink.logger.lock().unwrap() = Some(logger.clone());
+        .expect("test operation failed");
+    *sink.logger.lock().expect("test operation failed") = Some(logger.clone());
     assert!(logger.log(Level::Info, "outer"));
     assert!(logger.flush(Duration::from_secs(5)));
     assert!(logger.log(Level::Info, "outer"));
@@ -495,7 +602,7 @@ fn close_succeeds_even_when_stop_cannot_enter_a_full_queue() {
         .queue_size(1)
         .add_sink(SinkConfig::new("slow", sink))
         .build()
-        .unwrap();
+        .expect("test operation failed");
     for index in 0..50 {
         logger.log(Level::Info, format!("record-{index}"));
     }
@@ -528,7 +635,7 @@ fn close_reports_flush_failure_instead_of_masking_it() {
         .queue_size(64)
         .add_sink(SinkConfig::new("flush-fail", Arc::new(FlushFailSink)))
         .build()
-        .unwrap();
+        .expect("test operation failed");
     assert!(logger.log(Level::Info, "one"));
     assert!(!logger.close(Duration::from_secs(5)));
     assert!(!logger.alive());
@@ -571,6 +678,31 @@ fn set_sinks_closes_removed_sinks_and_rejects_duplicate_names() {
 }
 
 #[test]
+fn removed_sink_drop_panic_is_isolated() {
+    struct DropPanicSink;
+    impl Sink for DropPanicSink {
+        fn write(&self, _record: &Record) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+    impl Drop for DropPanicSink {
+        fn drop(&mut self) {
+            panic!("intentional drop panic");
+        }
+    }
+
+    let logger = logger_with(Arc::new(DropPanicSink), 64);
+    assert!(logger.set_sinks_with_close_removed(vec![SinkConfig::new(
+        "replacement",
+        Arc::new(CaptureSink::default()),
+    )]));
+    assert!(!logger.flush(Duration::from_secs(5)));
+    assert!(logger.alive());
+    assert!(logger.snapshot().sink_panics >= 1);
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
 fn set_sinks_does_not_close_removed_sink_by_default() {
     let first = Arc::new(CaptureSink::default());
     let logger = logger_with(first.clone(), 64);
@@ -594,7 +726,7 @@ fn set_sinks_from_writer_thread_is_rejected() {
     }
     impl Sink for ControlSink {
         fn write(&self, _record: &Record) -> Result<(), SinkError> {
-            let logger = self.logger.lock().unwrap().clone();
+            let logger = self.logger.lock().expect("test operation failed").clone();
             if let Some(logger) = logger {
                 let replacement = SinkConfig::new("other", Arc::new(CaptureSink::default()));
                 if !logger.set_sinks(vec![replacement]) {
@@ -612,8 +744,8 @@ fn set_sinks_from_writer_thread_is_rejected() {
         .queue_size(64)
         .add_sink(SinkConfig::new("control", sink.clone()))
         .build()
-        .unwrap();
-    *sink.logger.lock().unwrap() = Some(Arc::new(logger.clone()));
+        .expect("test operation failed");
+    *sink.logger.lock().expect("test operation failed") = Some(Arc::new(logger.clone()));
     assert!(logger.log(Level::Info, "one"));
     assert!(logger.flush(Duration::from_secs(5)));
     assert_eq!(sink.accepted.load(Ordering::Relaxed), 1);
@@ -624,7 +756,7 @@ fn set_sinks_from_writer_thread_is_rejected() {
 fn file_sink_level_bounds_apply_through_sink_config() {
     let dir = std::env::temp_dir().join(format!("tracing-level-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).expect("test operation failed");
     let path = dir.join("level.log");
     let sink = FileSink::new(
         &path,
@@ -633,12 +765,12 @@ fn file_sink_level_bounds_apply_through_sink_config() {
             ..Default::default()
         },
     )
-    .unwrap();
+    .expect("test operation failed");
     let logger = LoggerBuilder::new("level-bounds")
         .queue_size(64)
         .add_sink(SinkConfig::new("file", Arc::new(sink)))
         .build()
-        .unwrap();
+        .expect("test operation failed");
     logger.log(Level::Info, "should-be-filtered");
     logger.log(Level::Error, "kept");
     assert!(logger.flush(Duration::from_secs(5)));
@@ -653,13 +785,13 @@ fn file_sink_level_bounds_apply_through_sink_config() {
 fn failed_rotation_backoff_applies_within_one_batch() {
     let dir = std::env::temp_dir().join(format!("tracing-backoff-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).expect("test operation failed");
     let path = dir.join("app.log");
     for index in 1..=3 {
-        std::fs::write(dir.join(format!("app.log.{index}")), b"x").unwrap();
+        std::fs::write(dir.join(format!("app.log.{index}")), b"x").expect("test operation failed");
     }
     // .4 是目录，使 .3 -> .4 的目标“已存在”，触发轮转跳过 + 退避.
-    std::fs::create_dir_all(dir.join("app.log.4")).unwrap();
+    std::fs::create_dir_all(dir.join("app.log.4")).expect("test operation failed");
     let sink = FileSink::new(
         &path,
         FileSinkOptions {
@@ -671,7 +803,7 @@ fn failed_rotation_backoff_applies_within_one_batch() {
             ..Default::default()
         },
     )
-    .unwrap();
+    .expect("test operation failed");
     let texts: Vec<String> = (0..100)
         .map(|index| format!("record-{index:03}-abcdefghij"))
         .collect();
@@ -729,7 +861,7 @@ fn queue_byte_budget_accepts_oversized_payloads_and_releases_after_close() {
         .max_queued_bytes(1024)
         .add_sink(SinkConfig::new("capture", sink.clone()))
         .build()
-        .unwrap();
+        .expect("test operation failed");
 
     assert!(logger.log(Level::Info, "x".repeat(4096)));
     assert!(logger.flush(Duration::from_secs(5)));
@@ -756,7 +888,7 @@ fn reusable_record_batch_submits_and_clears() {
             Arc::clone(&sink) as Arc<dyn Sink>,
         ))
         .build()
-        .unwrap();
+        .expect("test operation failed");
 
     let mut batch = logger.batch();
     for index in 0..100 {
@@ -785,7 +917,7 @@ fn batch_producer_flushes_on_size_and_drop_and_sets_target() {
             Arc::clone(&sink) as Arc<dyn Sink>,
         ))
         .build()
-        .unwrap();
+        .expect("test operation failed");
 
     {
         let mut producer = logger.batch_producer_with_size(4);
@@ -824,7 +956,7 @@ fn log_static_reuses_interned_text_and_sets_target() {
             Arc::clone(&sink) as Arc<dyn Sink>,
         ))
         .build()
-        .unwrap();
+        .expect("test operation failed");
 
     assert!(logger.log_static(Level::Info, LITERAL));
     assert!(logger.log_static(Level::Info, LITERAL));
@@ -847,7 +979,7 @@ fn preformatted_block_writes_lines_with_one_enqueue() {
             Arc::clone(&sink) as Arc<dyn Sink>,
         ))
         .build()
-        .unwrap();
+        .expect("test operation failed");
 
     assert_eq!(logger.log_preformatted_block(Level::Info, ""), 0);
     assert_eq!(
@@ -872,7 +1004,7 @@ fn close_waits_for_producers_and_loses_no_accepted_records() {
             Arc::clone(&sink) as Arc<dyn Sink>,
         ))
         .build()
-        .unwrap();
+        .expect("test operation failed");
 
     let mut producers = Vec::new();
     for worker in 0..4 {
@@ -887,12 +1019,385 @@ fn close_waits_for_producers_and_loses_no_accepted_records() {
     thread::sleep(Duration::from_millis(30));
     let closed = logger.close(Duration::from_secs(10));
     for producer in producers {
-        producer.join().unwrap();
+        producer.join().expect("test operation failed");
     }
     assert!(closed, "close must drain producers before Stop");
     let snapshot = logger.snapshot();
     let emitted: u64 = snapshot.emitted.iter().sum();
     assert_eq!(emitted as usize, sink.count(), "{snapshot:?}");
+}
+
+/// 首条写入阻塞，用来精确控制旧表记录、控制消息与替换的先后顺序.
+struct GatedSink {
+    started: std::sync::mpsc::Sender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    records: Mutex<Vec<String>>,
+    closes_after_writes: AtomicUsize,
+    flushes: AtomicUsize,
+}
+
+impl GatedSink {
+    fn new() -> (
+        Arc<Self>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let sink = Arc::new(Self {
+            started: started_tx,
+            release: Mutex::new(release_rx),
+            records: Mutex::new(Vec::new()),
+            closes_after_writes: AtomicUsize::new(0),
+            flushes: AtomicUsize::new(0),
+        });
+        (sink, started_rx, release_tx)
+    }
+}
+
+impl Sink for GatedSink {
+    fn write(&self, record: &Record) -> Result<(), SinkError> {
+        let mut records = self.records.lock().expect("test operation failed");
+        if records.is_empty() {
+            let _ = self.started.send(());
+            let _ = self.release.lock().expect("test operation failed").recv();
+        }
+        records.push(record.message.to_string());
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), SinkError> {
+        self.flushes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn close(&self) -> Result<(), SinkError> {
+        self.closes_after_writes.store(
+            self.records.lock().expect("test operation failed").len(),
+            Ordering::Relaxed,
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn flush_covers_records_already_bound_to_a_retired_table() {
+    let (old, started_rx, release_tx) = GatedSink::new();
+    let new = Arc::new(CaptureSink::default());
+    let logger = LoggerBuilder::new("retired-flush")
+        .queue_size(8)
+        .add_sink(SinkConfig::new("old", old.clone()))
+        .build()
+        .expect("test operation failed");
+    assert!(logger.log(Level::Info, "first"));
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer did not start");
+    assert!(logger.log(Level::Info, "old-tail"));
+    assert!(logger.set_sinks(vec![SinkConfig::new("new", new.clone())]));
+    release_tx.send(()).expect("release writer");
+    assert!(logger.flush(Duration::from_secs(5)));
+    assert_eq!(
+        &*old.records.lock().expect("test operation failed"),
+        &["first".to_string(), "old-tail".to_string()]
+    );
+    assert_eq!(
+        old.flushes.load(Ordering::Relaxed),
+        1,
+        "flush skipped the retired table"
+    );
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+struct BlockingMessage {
+    started: std::sync::mpsc::Sender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl From<BlockingMessage> for Arc<str> {
+    fn from(message: BlockingMessage) -> Self {
+        let _ = message.started.send(());
+        let _ = message
+            .release
+            .lock()
+            .expect("test operation failed")
+            .recv();
+        Arc::from("late-old-record")
+    }
+}
+
+#[test]
+fn removed_sink_close_waits_for_a_registered_old_table_producer() {
+    let old = Arc::new(CaptureSink::default());
+    let logger = LoggerBuilder::new("producer-close-race")
+        .queue_size(8)
+        .add_sink(SinkConfig::new("old", old.clone()))
+        .build()
+        .expect("test operation failed");
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let producer_logger = logger.clone();
+    let producer = thread::spawn(move || {
+        producer_logger.log(
+            Level::Info,
+            BlockingMessage {
+                started: started_tx,
+                release: Mutex::new(release_rx),
+            },
+        )
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("producer did not load the old table");
+    assert!(logger.set_sinks_with_close_removed(vec![SinkConfig::new(
+        "new",
+        Arc::new(CaptureSink::default()),
+    )]));
+    // CloseSink 已经能到达 writer，但旧表生产者尚未完成消息转换与发送.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while old.closes.load(Ordering::Relaxed) != 0 && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        old.closes.load(Ordering::Relaxed),
+        0,
+        "close ran before the old producer sent"
+    );
+    release_tx.send(()).expect("release producer");
+    assert!(producer.join().expect("producer panicked"));
+    assert!(logger.flush(Duration::from_secs(5)));
+    assert_eq!(old.count(), 1);
+    assert_eq!(old.closes.load(Ordering::Relaxed), 1);
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn flush_deduplicates_a_sink_shared_by_current_and_retired_tables() {
+    let (shared, started_rx, release_tx) = GatedSink::new();
+    let logger = LoggerBuilder::new("dedup-flush")
+        .queue_size(8)
+        .add_sink(SinkConfig::new("old", shared.clone()))
+        .build()
+        .expect("test operation failed");
+    assert!(logger.log(Level::Info, "first"));
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer did not start");
+    assert!(logger.log(Level::Info, "old-tail"));
+    assert!(logger.set_sinks(vec![SinkConfig::new("new", shared.clone())]));
+    release_tx.send(()).expect("release writer");
+    assert!(logger.flush(Duration::from_secs(5)));
+    assert_eq!(shared.flushes.load(Ordering::Relaxed), 1);
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn close_removed_waits_for_old_table_producers_and_flushes() {
+    let (old, started_rx, release_tx) = GatedSink::new();
+    let logger = LoggerBuilder::new("retired-close")
+        .queue_size(8)
+        .add_sink(SinkConfig::new("old", old.clone()))
+        .build()
+        .expect("test operation failed");
+    assert!(logger.log(Level::Info, "first"));
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer did not start");
+    assert!(logger.log(Level::Info, "old-tail"));
+    assert!(logger.set_sinks_with_close_removed(vec![SinkConfig::new(
+        "new",
+        Arc::new(CaptureSink::default())
+    )]));
+    release_tx.send(()).expect("release writer");
+    assert!(logger.flush(Duration::from_secs(5)));
+    assert_eq!(
+        old.closes_after_writes.load(Ordering::Relaxed),
+        2,
+        "close raced an old-table write"
+    );
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn second_stop_during_drain_waits_for_the_final_result() {
+    let (gate, started_rx, release_tx) = GatedSink::new();
+    let logger = LoggerBuilder::new("second-stop")
+        .queue_size(64)
+        .add_sink(SinkConfig::new("gate", gate))
+        .build()
+        .expect("test operation failed");
+    assert!(logger.log(Level::Info, "first"));
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer did not start");
+    for index in 0..10 {
+        assert!(logger.log(Level::Info, format!("tail-{index}")));
+    }
+    assert!(!logger.close(Duration::ZERO));
+    let second_logger = logger.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let second = thread::spawn(move || {
+        done_tx
+            .send(second_logger.close(Duration::from_secs(5)))
+            .expect("send close result");
+    });
+    // 第一条 Stop 已入队；等到第二条 Stop 也进入 FIFO 再释放 writer.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while logger.pending() < 12 && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(logger.pending() >= 12);
+    release_tx.send(()).expect("release writer");
+    assert!(done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second close timed out"));
+    second.join().expect("second close worker");
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn full_queue_defers_removed_sink_close_until_a_later_flush() {
+    let (old, started_rx, release_tx) = GatedSink::new();
+    let logger = LoggerBuilder::new("pending-close")
+        .queue_size(1)
+        .max_queued_bytes(1 << 20)
+        .add_sink(SinkConfig::new("old", old.clone()))
+        .build()
+        .expect("test operation failed");
+    assert!(logger.log(Level::Info, "first"));
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer did not start");
+    assert!(logger.log(Level::Info, "queued"));
+    assert!(logger.set_sinks_with_close_removed(vec![SinkConfig::new(
+        "new",
+        Arc::new(CaptureSink::default())
+    )]));
+    assert_eq!(old.closes_after_writes.load(Ordering::Relaxed), 0);
+    release_tx.send(()).expect("release writer");
+    assert!(logger.flush(Duration::from_secs(5)));
+    assert_eq!(
+        old.closes_after_writes.load(Ordering::Relaxed),
+        2,
+        "full-queue close was never retried"
+    );
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn full_queue_defers_removed_sink_close_until_logger_close() {
+    let (old, started_rx, release_tx) = GatedSink::new();
+    let logger = LoggerBuilder::new("pending-close-stop")
+        .queue_size(1)
+        .max_queued_bytes(1 << 20)
+        .add_sink(SinkConfig::new("old", old.clone()))
+        .build()
+        .expect("test operation failed");
+    assert!(logger.log(Level::Info, "first"));
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer did not start");
+    assert!(logger.log(Level::Info, "queued"));
+    assert!(logger.set_sinks_with_close_removed(vec![SinkConfig::new(
+        "new",
+        Arc::new(CaptureSink::default()),
+    )]));
+    release_tx.send(()).expect("release writer");
+    assert!(logger.close(Duration::from_secs(5)));
+    assert_eq!(
+        old.closes_after_writes.load(Ordering::Relaxed),
+        2,
+        "final close did not retry the pending close"
+    );
+}
+
+#[test]
+fn oversized_string_capacity_is_charged_to_the_queue_budget() {
+    let (gate, started_rx, release_tx) = GatedSink::new();
+    let logger = LoggerBuilder::new("capacity-budget")
+        .queue_size(8)
+        .max_queued_bytes(1024)
+        .add_sink(SinkConfig::new("gate", gate))
+        .build()
+        .expect("test operation failed");
+    assert!(logger.log(Level::Info, "first"));
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer did not start");
+    let mut block = String::with_capacity(1 << 20);
+    block.push_str("tiny");
+    assert_eq!(logger.log_preformatted_block(Level::Info, block), 1);
+    assert!(
+        logger.snapshot().queued_bytes < (1 << 20),
+        "retained capacity was not shrunk before budgeting"
+    );
+    release_tx.send(()).expect("release writer");
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn log_many_stops_consuming_an_infinite_iterator_after_close() {
+    let logger = logger_with(Arc::new(CaptureSink::default()), 8);
+    assert!(logger.close(Duration::from_secs(5)));
+    let mut pulls = 0usize;
+    let accepted = logger.log_many(std::iter::from_fn(|| {
+        pulls += 1;
+        Some(Record::new(Level::Info, "unreachable"))
+    }));
+    assert_eq!(accepted, 0);
+    assert_eq!(pulls, 0, "closed log_many consumed the iterator");
+}
+
+#[test]
+fn public_record_batch_push_is_locally_bounded() {
+    let logger = logger_with(Arc::new(CaptureSink::default()), 4096);
+    let mut batch = logger.batch();
+    let mut accepted = 0usize;
+    for index in 0..4096 {
+        if batch.try_push(Record::new(Level::Info, format!("row-{index}"))) {
+            accepted += 1;
+        }
+    }
+    assert!(
+        accepted <= 512,
+        "push bypassed the local record limit: {accepted}"
+    );
+    assert_eq!(
+        batch.rejected(),
+        0,
+        "try_push reports rejection only to its caller"
+    );
+    batch.push(Record::new(Level::Info, "x".repeat(16 * 1024 * 1024)));
+    assert_eq!(
+        batch.rejected(),
+        1,
+        "compatible push records limit rejections"
+    );
+    assert!(batch.bytes() <= 4 * 1024 * 1024);
+    batch.clear();
+    assert!(batch.try_push(Record::new(Level::Info, "x".repeat(3 * 1024 * 1024))));
+    assert!(!batch.try_push(Record::new(Level::Info, "x".repeat(3 * 1024 * 1024))));
+    assert!(!batch.try_push(Record::new(Level::Info, "x".repeat(16 * 1024 * 1024))));
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn batch_producer_rejects_oversized_records_in_empty_batches() {
+    let sink = Arc::new(CaptureSink::default());
+    let logger = LoggerBuilder::new("producer-oversize")
+        .queue_size(16)
+        .max_queued_bytes(1024)
+        .add_sink(SinkConfig::new("capture", sink.clone()))
+        .build()
+        .expect("test operation failed");
+    let mut producer = logger.batch_producer();
+    assert!(!producer.log(Level::Info, "x".repeat(2048)));
+    assert!(producer.is_empty());
+    assert!(producer.log(Level::Info, "small"));
+    assert_eq!(producer.flush(), 1);
+    assert!(logger.flush(Duration::from_secs(5)));
+    assert_eq!(sink.count(), 1);
+    assert!(logger.close(Duration::from_secs(5)));
 }
 
 #[test]
@@ -913,4 +1418,397 @@ fn queue_budget_limits_reject_unrepresentable_sizes() {
             .build(),
         Err(BuildError::QueueBytesTooLarge)
     ));
+}
+
+#[test]
+fn readding_a_sink_cancels_its_pending_close_before_worker_runs() {
+    for use_add in [true, false] {
+        let (old, started_rx, release_tx) = GatedSink::new();
+        let new = Arc::new(CaptureSink::default());
+        let logger = LoggerBuilder::new("cancel-pending-close")
+            .queue_size(8)
+            .add_sink(SinkConfig::new("old", old.clone()))
+            .build()
+            .expect("test operation failed");
+        assert!(logger.log(Level::Info, "block"));
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer did not start");
+        assert!(logger.set_sinks_with_close_removed(vec![SinkConfig::new("new", new.clone(),)]));
+        let readded = SinkConfig::new("old-again", old.clone());
+        assert!(if use_add {
+            logger.try_add_sink(readded)
+        } else {
+            logger.set_sinks(vec![SinkConfig::new("new", new.clone()), readded])
+        });
+        release_tx.send(()).expect("release writer");
+
+        assert!(logger.log(Level::Info, "after-readd"));
+        assert!(logger.flush(Duration::from_secs(5)));
+        assert_eq!(
+            old.closes_after_writes.load(Ordering::Relaxed),
+            0,
+            "worker closed a sink that was active in the newly published table"
+        );
+        assert_eq!(
+            &*old.records.lock().expect("test operation failed"),
+            &["block".to_string(), "after-readd".to_string()]
+        );
+        assert!(logger.close(Duration::from_secs(5)));
+    }
+}
+
+#[test]
+fn readding_a_sink_during_its_close_callback_is_rejected() {
+    struct BlockingCloseSink {
+        started: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        closes: AtomicUsize,
+    }
+
+    impl Sink for BlockingCloseSink {
+        fn write(&self, _record: &Record) -> Result<(), SinkError> {
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), SinkError> {
+            let _ = self.started.send(());
+            let _ = self.release.lock().expect("test operation failed").recv();
+            self.closes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let old = Arc::new(BlockingCloseSink {
+        started: started_tx,
+        release: Mutex::new(release_rx),
+        closes: AtomicUsize::new(0),
+    });
+    let logger = LoggerBuilder::new("close-readd-race")
+        .queue_size(8)
+        .add_sink(SinkConfig::new("old", old.clone()))
+        .build()
+        .expect("test operation failed");
+    assert!(logger.set_sinks_with_close_removed(vec![SinkConfig::new(
+        "new",
+        Arc::new(CaptureSink::default()),
+    )]));
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer did not enter close");
+
+    assert!(
+        !logger.try_add_sink(SinkConfig::new("old-again", old.clone())),
+        "a sink whose close callback is running must not become active again"
+    );
+    assert_eq!(logger.snapshot().sinks.len(), 1);
+    assert_eq!(logger.snapshot().sinks[0].name, "new");
+    release_tx.send(()).expect("release close");
+    assert!(logger.flush(Duration::from_secs(5)));
+    assert_eq!(old.closes.load(Ordering::Relaxed), 1);
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn flush_retains_retired_file_sink_until_its_buffer_is_flushed() {
+    struct SignalSink {
+        wrote: Mutex<std::sync::mpsc::Sender<()>>,
+    }
+
+    impl Sink for SignalSink {
+        fn needs_timestamp(&self) -> bool {
+            false
+        }
+
+        fn write(&self, _record: &Record) -> Result<(), SinkError> {
+            let _ = self.wrote.lock().expect("test operation failed").send(());
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "tracing-retired-file-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("test operation failed");
+    let path = dir.join("old.log");
+    let old = FileSink::new(
+        &path,
+        FileSinkOptions {
+            flush_each: false,
+            io_backend: tracing_logger::IoBackend::Buffered,
+            line_break: Some("\n".to_string()),
+            ..Default::default()
+        },
+    )
+    .expect("test operation failed");
+    let (wrote_tx, wrote_rx) = std::sync::mpsc::channel();
+    let logger = LoggerBuilder::new("retired-file-flush")
+        .queue_size(8)
+        .add_sink(SinkConfig::new("old", Arc::new(old.clone())))
+        .build()
+        .expect("test operation failed");
+    assert!(logger.log(Level::Info, "retired-buffered-record"));
+    assert!(logger.set_sinks(vec![SinkConfig::new(
+        "new",
+        Arc::new(SignalSink {
+            wrote: Mutex::new(wrote_tx),
+        }),
+    )]));
+    assert!(logger.log(Level::Info, "new-marker"));
+    wrote_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer did not process the new table");
+
+    // 此时旧表最后一条消息已处理并释放最后一个消息 Arc；旧实现只剩 Weak，flush 会漏掉它.
+    assert!(logger.flush(Duration::from_secs(5)));
+    let text = std::fs::read_to_string(&path).expect("test operation failed");
+    assert!(text.contains("retired-buffered-record"), "{text}");
+    assert!(logger.close(Duration::from_secs(5)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn retired_table_retention_is_bounded_and_recovers_after_flush() {
+    let sink = Arc::new(CaptureSink::default());
+    let logger = logger_with(sink.clone(), 8);
+    let mut accepted = 0usize;
+    for _ in 0..2048 {
+        if !logger.set_sinks(vec![SinkConfig::new("capture", sink.clone())]) {
+            break;
+        }
+        accepted += 1;
+    }
+    assert!(accepted > 0, "the first replacement was rejected");
+    assert!(
+        accepted < 2048,
+        "retired tables were retained without a bound"
+    );
+    assert!(logger.flush(Duration::from_secs(5)));
+    assert!(logger.set_sinks(vec![SinkConfig::new("capture", sink.clone())]));
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn flush_barrier_drop_panic_is_reported_before_ack() {
+    struct DropPanicSink {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Sink for DropPanicSink {
+        fn write(&self, _record: &Record) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    impl Drop for DropPanicSink {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+            panic!("intentional barrier table drop panic");
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let logger = LoggerBuilder::new("barrier-drop-panic")
+        .queue_size(8)
+        .add_sink(SinkConfig::new(
+            "old",
+            Arc::new(DropPanicSink {
+                drops: Arc::clone(&drops),
+            }),
+        ))
+        .build()
+        .expect("test operation failed");
+    assert!(logger.set_sinks(vec![SinkConfig::new(
+        "new",
+        Arc::new(CaptureSink::default()),
+    )]));
+    assert!(!logger.flush(Duration::from_secs(5)));
+    assert!(logger.alive(), "barrier Drop panic killed the writer");
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert!(logger.snapshot().sink_panics >= 1);
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn final_barrier_drop_panic_makes_close_fail_without_killing_writer_first() {
+    struct DropPanicSink {
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Sink for DropPanicSink {
+        fn write(&self, _record: &Record) -> Result<(), SinkError> {
+            Ok(())
+        }
+    }
+
+    impl Drop for DropPanicSink {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+            panic!("intentional final table drop panic");
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let logger = LoggerBuilder::new("final-drop-panic")
+        .queue_size(8)
+        .add_sink(SinkConfig::new(
+            "old",
+            Arc::new(DropPanicSink {
+                drops: Arc::clone(&drops),
+            }),
+        ))
+        .build()
+        .expect("test operation failed");
+    assert!(logger.set_sinks(vec![SinkConfig::new(
+        "new",
+        Arc::new(CaptureSink::default()),
+    )]));
+    assert!(!logger.close(Duration::from_secs(5)));
+    assert!(!logger.alive());
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert!(!logger.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn pending_close_deduplicates_the_same_arc_under_different_names() {
+    let old = Arc::new(CaptureSink::default());
+    let logger = LoggerBuilder::new("pending-close-dedup")
+        .queue_size(8)
+        .add_sink(SinkConfig::new("old-a", old.clone()))
+        .add_sink(SinkConfig::new("old-b", old.clone()))
+        .build()
+        .expect("test operation failed");
+    assert!(logger.set_sinks_with_close_removed(vec![SinkConfig::new(
+        "new",
+        Arc::new(CaptureSink::default()),
+    )]));
+    assert!(logger.flush(Duration::from_secs(5)));
+    assert!(logger.flush(Duration::from_secs(5)));
+    assert_eq!(old.closes.load(Ordering::Relaxed), 1);
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn pending_close_failure_is_included_in_flush_ack_and_retried() {
+    struct FailCloseOnceSink {
+        closes: AtomicUsize,
+        writes: AtomicUsize,
+        started: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Sink for FailCloseOnceSink {
+        fn write(&self, _record: &Record) -> Result<(), SinkError> {
+            if self.writes.fetch_add(1, Ordering::Relaxed) == 0 {
+                let _ = self.started.send(());
+                let _ = self.release.lock().expect("test operation failed").recv();
+            }
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), SinkError> {
+            if self.closes.fetch_add(1, Ordering::Relaxed) == 0 {
+                Err(SinkError::new("first close fails"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let old = Arc::new(FailCloseOnceSink {
+        closes: AtomicUsize::new(0),
+        writes: AtomicUsize::new(0),
+        started: started_tx,
+        release: Mutex::new(release_rx),
+    });
+    let logger = LoggerBuilder::new("pending-close-ack")
+        .queue_size(1)
+        .max_queued_bytes(1 << 20)
+        .add_sink(SinkConfig::new("old", old.clone()))
+        .build()
+        .expect("test operation failed");
+    assert!(logger.log(Level::Info, "block"));
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer did not start");
+    assert!(logger.log(Level::Info, "queued"));
+    assert!(logger.set_sinks_with_close_removed(vec![SinkConfig::new(
+        "new",
+        Arc::new(CaptureSink::default()),
+    )]));
+    // 队列已满，CloseSink 唤醒消息无法入队；首次 close 必须由下面的 Flush 屏障执行.
+    release_tx.send(()).expect("release writer");
+    assert!(!logger.flush(Duration::from_secs(5)));
+    assert_eq!(old.closes.load(Ordering::Relaxed), 1);
+    assert!(logger.flush(Duration::from_secs(5)));
+    assert_eq!(old.closes.load(Ordering::Relaxed), 2);
+    assert!(logger.close(Duration::from_secs(5)));
+}
+
+#[test]
+fn pending_close_failure_is_included_in_finished_close_result() {
+    struct FailCloseOnceSink {
+        closes: AtomicUsize,
+        writes: AtomicUsize,
+        started: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Sink for FailCloseOnceSink {
+        fn write(&self, _record: &Record) -> Result<(), SinkError> {
+            if self.writes.fetch_add(1, Ordering::Relaxed) == 0 {
+                let _ = self.started.send(());
+                let _ = self.release.lock().expect("test operation failed").recv();
+            }
+            Ok(())
+        }
+
+        fn close(&self) -> Result<(), SinkError> {
+            if self.closes.fetch_add(1, Ordering::Relaxed) == 0 {
+                Err(SinkError::new("first close fails"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let old = Arc::new(FailCloseOnceSink {
+        closes: AtomicUsize::new(0),
+        writes: AtomicUsize::new(0),
+        started: started_tx,
+        release: Mutex::new(release_rx),
+    });
+    let logger = LoggerBuilder::new("pending-close-finished")
+        .queue_size(1)
+        .max_queued_bytes(1 << 20)
+        .add_sink(SinkConfig::new("old", old.clone()))
+        .build()
+        .expect("test operation failed");
+    assert!(logger.log(Level::Info, "block"));
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer did not start");
+    assert!(logger.log(Level::Info, "queued"));
+    assert!(logger.set_sinks_with_close_removed(vec![SinkConfig::new(
+        "new",
+        Arc::new(CaptureSink::default()),
+    )]));
+    release_tx.send(()).expect("release writer");
+    assert!(!logger.close(Duration::from_secs(5)));
+    assert_eq!(old.closes.load(Ordering::Relaxed), 2);
+    assert!(!logger.alive());
+    assert!(!logger.close(Duration::from_secs(5)));
+    assert!(!logger.flush(Duration::from_secs(5)));
 }

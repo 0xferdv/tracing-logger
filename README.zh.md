@@ -28,9 +28,8 @@ tracing-logger 把记录交给有界队列和独立 writer，文件 I/O、轮转
 完成。
 
 核心路径由 abi3 原生扩展实现，并保留常用调用方式：`LoggerConfig`、`getLogger`、
-`info`/`exception`、异步 `a*`、`catch`/`acatch` 和健康快照。单线程实测中，
-逐条路径约 100 万条/秒，`fmt="%(message)s"` 的内部批量路径约 220 万条/秒；
-业务线程只做格式化和入队，不打开文件，也不拿全局锁。
+`info`/`exception`、异步 `a*`、`catch`/`acatch` 和健康快照。业务线程只做格式化
+和入队，不打开文件，也不拿全局锁。
 
 ## ✨ 核心特性
 
@@ -57,7 +56,8 @@ tracing-logger 把记录交给有界队列和独立 writer，文件 I/O、轮转
 ### 环境要求
 
 - Python 3.12+。wheel 使用 `abi3-py312`，一个平台的轮子可覆盖 CPython 3.12 / 3.13 / 3.14。
-- Windows x64 与 Linux x86_64 wheel 由 CI 覆盖；Linux aarch64 为 manylinux_2_28 交叉构建。
+- Windows x64 与 Linux x86_64 wheel 由 CI 覆盖；Linux aarch64 为 manylinux_2_17
+  交叉构建，并在发布准备阶段做冒烟验证。
 - 原生扩展运行时不依赖编译器和额外 Python 包；gzip、zstd、lz4 已编进扩展，
   Python 回退落点同样走原生压缩器。`zstandard` / `lz4` 只在测试里用于解压校验。
 
@@ -73,7 +73,7 @@ pip install tracing-logger
 pip install tracing-logger==0.1.2
 ```
 
-`pip` 会按平台选择 Windows x64、Linux x86_64 或 Linux aarch64（glibc >= 2.28）的轮子。
+`pip` 会按平台选择 Windows x64、Linux x86_64 或 Linux aarch64（glibc >= 2.17）的轮子。
 安装后可验证：
 
 ```python
@@ -90,10 +90,10 @@ print(tracing_logger.__version__)  # 0.1.2
 pip install tracing_logger-0.1.2-cp312-abi3-win_amd64.whl
 
 # Linux x86_64
-pip install tracing_logger-0.1.2-cp312-abi3-manylinux_2_28_x86_64.whl
+pip install tracing_logger-0.1.2-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
 
 # Linux aarch64
-pip install tracing_logger-0.1.2-cp312-abi3-manylinux_2_28_aarch64.whl
+pip install tracing_logger-0.1.2-cp312-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl
 ```
 
 ### 最小示例
@@ -139,7 +139,9 @@ logs/billing_error.log  # >= ERROR
 ```
 
 默认 logger 名是 `run` 时，错误文件叫 `error.log`。`console=True` 时记录也会写到
-stderr。文件懒打开：创建配置和 logger 不会碰磁盘，第一次写入时才创建目录和文件。
+stderr。日志文件懒打开：创建配置和 logger 不会打开日志文件，第一次写入时才创建目录
+和日志文件。`instance_lock=True` 是例外：装配 logger 时获取跨进程锁会创建
+`<日志文件>.lock`，必要时也会创建其父目录。
 
 ### 日常调用
 
@@ -158,6 +160,28 @@ except PaymentError:
 log.log("INFO", "custom level")     # 级别名或数值
 log.log(30, "warning by number")
 ```
+
+### 标准库 `logging` 桥接
+
+已有 `logging.getLogger(...)` 调用可以保留标准库的层级、过滤器、formatter 和
+`propagate` 语义，只把写管线换成 tracing-logger：
+
+```python
+import logging
+from tracing_logger import LoggerConfig, TracingHandler
+
+handler = TracingHandler(LoggerConfig.for_service("app"))
+handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+logging.basicConfig(handlers=[handler], level=logging.INFO)
+
+logging.getLogger("app.worker").info("order %s created", order_id)
+```
+
+`TracingHandler` 只调用一次标准库 formatter，随后直接入队，不会再次套用核心 `fmt`。
+它支持 `logging.config.dictConfig`、`logging.config.fileConfig`、`LoggerAdapter`、
+`exc_info` 和 `stack_info`。设置 `structured=True` 可把动态 `LogRecord` 属性作为 JSON
+extra 传递。需要显式安装并恢复 root logger 时，使用 `install_stdlib_bridge(...)` 和
+`uninstall_stdlib_bridge()`。
 
 ### 推荐用法
 
@@ -275,8 +299,8 @@ if log.isEnabledFor(10):             # 拼复杂消息前先判断
   `LoggerConfig(traceback=False)` 控制。`error` / `critical` 在 `except`
   内的自动补栈由 `auto_exc_info` 控制。
 - 渲染失败不会向业务抛异常：计入 `health()["format_failures"]`，向 stderr 写一条
-  诊断，该条记录不投递。`extra` 字段非法会把 `ValueError` 抛回调用方，同时累计
-  `format_failures`。
+  诊断，该条记录不投递。`extra` 字段非法会抛回调用方，同时累计 `format_failures`：
+  保留字段抛 `KeyError`，非字符串键抛 `TypeError`。
 
 默认行格式：
 
@@ -354,9 +378,11 @@ asyncio.run(main())
 - 异步方法返回 awaitable；没有 await 时不写出内容，待处理记录会被丢弃并计入
   `health()["async_cancelled"]`。
 - 调用时捕获调用方位置和 `exc_info`，await 时渲染。
-- 每次异步发送都交给有界 executor；队列满时背压等待，不堵事件循环，也不会
-  饿死 `aflush`/`ashutdown`。全局 logger 共享一个进程级 executor，显式 `Runtime`
-  实例使用私有的有界 executor。
+- 异步发送与控制方法（`aflush`、`ashutdown`、`asetup_logging`、`aget_logger`、
+  `aget_service_logger`、`aadd_handler`、`aremove_handler`、`aadd_sink`、
+  `aremove_sink`）共用有界 executor。asyncio 默认线程池饱和时不会饿死 flush 或
+  shutdown。全局 logger 共享一个进程级 executor，显式 `Runtime` 实例使用私有的
+  有界 executor。
 - FastAPI / aiohttp 里可以直接 `await log.ainfo(...)`，不需要 `run_in_executor`。
 - 不要在自定义 `Sink` 内调用 `aflush` / `flush` / `shutdown`，这些控制调用会等待 writer。
 
@@ -425,7 +451,7 @@ class MemorySink:
         self.lines.extend(texts)
 
     def write_block(self, level_no, block):
-        self.lines.extend(block.splitlines())
+        self.lines.extend(block.split("\n"))
 
     def flush(self):
         pass
@@ -450,6 +476,7 @@ get_logger("memory").info("hello")
 
 - `write_many` 可选；不实现时逐条调用 `write`。
 - `write_block` 可选；实现后每批只创建一次 Python 调用，避免逐行对象开销。
+  按 `"\n"` 拆分而不是 `splitlines()`，以保留空记录。
 - `matches_all_levels = True` 适合接收所有级别的 sink。需要过滤时不要声明。
 - sink 的 `write` / `flush` / `close` 只在 writer 线程执行，内部不需要加锁。
 - 慢 Python sink 可以开启 `isolate_python_sinks=True`，把文件 sink 和 Python sink 分到
@@ -533,26 +560,22 @@ LoggerConfig(
 - fork 后 atfork 钩子会丢弃继承的写线程；子进程 `get_logger()` 会按父进程配置重建。
   不要复用父进程的运行时。
 
-## ⚡ 性能
+## 性能
 
-以下数据来自 Windows 10、8 逻辑核、release wheel、`NullSink`、单线程（2026-11-30）：
+仓库目前提供可复现的 **Rust 生产者**基准，没有端到端 Python 吞吐基准。此前 Python
+条/秒数字已移除：仓库内没有可复现这些数字的脚本、原始样本或基线。在补充版本化基准
+前，不应引用 Python 吞吐；基准必须记录 Python 版本、wheel、平台、CPU、logger 配置、
+sink、样本数和原始结果。
 
-| 路径 | 吞吐 |
-|---|---:|
-| `log.info` / `log.warning` / `log.warn`（默认模板） | 约 1.0–1.2M 条/秒 |
-| `log.error`（`auto_exc_info=True`） | 约 1.1–1.2M 条/秒 |
-| `log("INFO", ...)` | 约 0.8–0.9M 条/秒 |
-| `log(20, ...)` | 约 1.1–1.2M 条/秒 |
-| `log.info` + `fmt="%(message)s"` | 约 1.6–1.7M 条/秒 |
-| `log.info` + `log_batch=True` + `fmt="%(message)s"` | 约 2.1–2.3M 条/秒 |
-| `await log.ainfo(...)` + `fmt="%(message)s"` | 约 1.0–1.1M 条/秒 |
+在仓库根目录运行受支持的 Rust 基准：
 
-- 逐条路径处理约 180 字节的记录时约 1.1M 条/秒，约 200 MB/s；内部批量引擎加上
-  `FileSink` 可以超过这个字节速率。
-- 200 万条/秒需要 `fmt="%(message)s"` 加 `log_batch=True`。
-- 2 亿条/秒不是单机 Python 逐条调用的现实目标；这个量级必须按块或字节批处理。
+```bash
+cd crates/tracing-logger
+cargo bench --bench emit
+```
 
-以上数字是指示性的；CPU 型号、热降频和 logger 布局会造成约 ±20% 的波动。
+覆盖范围与基线命令见[基准说明](docs/benchmarks.md)。该结果不包含 Python 参数解析
+和 sink 回调，不能当作 Python 门面吞吐。
 
 Linux 构建默认包含 `io-uring` feature。文件 sink 首次打开时自动尝试 io_uring；
 Windows 自动尝试 Overlapped + IOCP；内核或系统调用不可用时回退 `BufWriter`。
@@ -581,8 +604,8 @@ Windows 自动尝试 Overlapped + IOCP；内核或系统调用不可用时回退
 | `crates/tracing-logger/tests/` | Rust 集成测试和压测入口 |
 
 原生核心就在本仓库的 `crates/tracing-logger`，由 maturin 构建成
-`tracing_logger._core`。`FileSink` 在自定义轮转、ANSI 颜色或原生 sink 不支持的编码下
-会退回纯 Python 实现。
+`tracing_logger._core`。`FileSink` 在自定义轮转、ANSI 颜色、原生 sink 不支持的编码，
+或可能产生非 UTF-8 字节的编码错误处理器（例如 `surrogateescape`）下会退回纯 Python 实现。
 
 ## 🛠️ 开发
 
@@ -605,7 +628,8 @@ cargo clippy --all-targets --features "python,compression,tracing" -- -D warning
 cargo test --features "python,compression,tracing"
 ```
 
-CI 在 Linux 上覆盖 io_uring 与 fork，在 Windows 上覆盖 IOCP。
+CI 在 Linux 上覆盖 io_uring 与 fork，在 Windows 上覆盖 IOCP；Python 3.13/3.14
+兼容性、MSRV 1.85、Miri 纯逻辑测试、依赖策略和 semver 检查由独立 job 执行。
 `maturin build --release --out dist` 生成 wheel。
 
 ## 🤝 贡献

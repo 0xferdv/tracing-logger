@@ -54,6 +54,11 @@ from tracing_logger.config import (
     getLevelNamesMapping,
     resolve_level,
 )
+from tracing_logger.integrations.logging import (
+    TracingHandler,
+    install_stdlib_bridge,
+    uninstall_stdlib_bridge,
+)
 from tracing_logger.lock import (
     InstanceLock,
     acquire_instance_lock,
@@ -142,6 +147,7 @@ __all__ = (
     "Sink",
     "SizeRotation",
     "TimeRotation",
+    "TracingHandler",
     "__version__",
     "acatch",
     "acquire_instance_lock",
@@ -163,6 +169,7 @@ __all__ = (
     "get_handlers",
     "get_logger",
     "get_service_logger",
+    "install_stdlib_bridge",
     "loggers",
     "preload",
     "prune_idle_loggers",
@@ -171,4 +178,5 @@ __all__ = (
     "set_logger_limit",
     "setup_logging",
     "shutdown",
+    "uninstall_stdlib_bridge",
 )

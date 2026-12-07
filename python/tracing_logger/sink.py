@@ -14,6 +14,7 @@ FileSink 支持懒打开、大小/时间轮转、归档清理和压缩. 标准 U
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import logging
 import os
@@ -22,7 +23,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Final, TextIO
+from typing import Any, Final, TextIO
 
 from tracing_logger import _core
 from tracing_logger.protocol import Handler, Sink
@@ -32,6 +33,19 @@ logger: Final = logging.getLogger(__name__)
 
 # 行分隔符: 沿用 stdlib 的行为(不强制 LF), 免得同一目录里的新旧日志一个 LF 一个 CRLF.
 LINE_TERMINATOR: Final[str] = "\n"
+
+
+class _PartialWriteError(OSError):
+    """批写失败时携带已成功写入的记录前缀长度.
+
+    Rust writer 读取 `successful_writes` 后避免把整个批次重复写到 stderr；
+    该属性只表示完整记录前缀，不把当前失败记录算作成功.
+    """
+
+    def __init__(self, successful_writes: int, cause: BaseException) -> None:
+        super().__init__(f"batch write failed after {successful_writes} record(s)")
+        self.successful_writes = successful_writes
+        self.__cause__ = cause
 
 
 # 控制台默认上色; 文件输出目标默认不上色(ANSI 会污染 grep/编辑器), 可用 FileSink(color=True)
@@ -153,18 +167,18 @@ def _compressed_archive_exists(target: Path) -> bool:
     )
 
 
-def _payload_size(payload: str, encoding: str, errors: str) -> int:
-    """计算文本落到文件后的字节数，包含文本层对行尾的翻译.
-
-    参数：`payload` 是最终文本；`encoding`/`errors` 必须与实际写入一致
-    （默认的 backslashreplace 会把不可编码字符扩成多个字节，按 replace 计量会低估大小）.
-    Windows 的 TextIO 会把写入的 ``\\n`` 翻译成 ``\\r\\n``；不能为了算大小先
-    ``replace`` 出一份新字符串，直接按换行数量补差值即可.
-    """
-    size = len(payload.encode(encoding, errors))
-    if os.linesep != LINE_TERMINATOR:
-        size += payload.count(LINE_TERMINATOR) * (len(os.linesep) - len(LINE_TERMINATOR))
-    return size
+def _strip_bom(payload: bytes) -> bytes:
+    """去掉增量编码器在首次编码时生成的 BOM（用于追加到已有文件）."""
+    for bom in (
+        codecs.BOM_UTF32_LE,
+        codecs.BOM_UTF32_BE,
+        codecs.BOM_UTF8,
+        codecs.BOM_UTF16_LE,
+        codecs.BOM_UTF16_BE,
+    ):
+        if payload.startswith(bom):
+            return payload[len(bom) :]
+    return payload
 
 
 def _native_spec(rotation: Rotation | None) -> dict[str, object] | None:
@@ -241,7 +255,8 @@ class _PythonFileSink:
         sync_each_batch: bool = False,
     ) -> None:
         """创建 Python 回退输出目标；参数见 `FileSink`."""
-        self.path = path
+        # 构造时固定绝对路径：调用方随后 chdir 不能改变活动文件或协调锁的位置.
+        self.path = Path(os.path.abspath(os.fspath(path)))
         self.rotation = rotation
         self.encoding = encoding
         self.encoding_errors = encoding_errors
@@ -262,6 +277,16 @@ class _PythonFileSink:
         self.rollover_count = 0
         self._lock = threading.RLock()
         self._stream: TextIO | None = None
+        # 尚未显式 flush 的正文；活动路径被外部删除时先丢弃旧句柄，再重放到新文件.
+        # 达到 buffer_size 即 flush 并清空，保证该缓冲有界.
+        self._pending_text = ""
+        # 外部 unlink 后的重放可能部分写入；失败时保留未写后缀并在下次写入前重试.
+        self._replay_pending = False
+        self._has_written = False
+        # 与 TextIOWrapper 相同的增量编码器，用于精确计算 BOM/状态ful 编码的字节数.
+        self._encoder: Any = None
+        self._encoder_started = False
+        self._encoder_bom = False
         self._size = 0
         # 轮转失败后的退避截止时间（monotonic），避免逐条重试 rename.
         self._rotation_retry_at = 0.0
@@ -292,31 +317,155 @@ class _PythonFileSink:
             return False
         return not (self.max_level is not None and level_no >= self.max_level)
 
-    def _write_one(self, text: str, *, flush: bool) -> None:
-        """写一行；参数 `text` 是最终文本，`flush` 表示写后是否刷缓冲."""
+    def _remember_pending(self, payload: str) -> None:
+        """记录尚未显式 flush 的正文，超过缓冲阈值后提前刷盘.
+
+        参数：`payload` 是刚写入文本流的正文.
+        返回：无.
+        原因：外部删除活动路径时需要重放；阈值与文件缓冲同量级，避免无界保留字符串.
+        """
+        self._pending_text += payload
+        if len(self._pending_text) < max(self.buffer_size, 1024):
+            return
+        stream = self._stream
+        if stream is not None:
+            stream.flush()
+        self._pending_text = ""
+
+    def _reopen_missing_locked(self) -> None:
+        """活动路径消失时丢弃旧句柄并在新文件中重放未刷盘正文.
+
+        调用方持有 `_lock` 与跨进程协调锁.
+        原因：先把旧流 flush 到已 unlink 的 inode 再重开，会让缓冲记录永久丢失.
+        """
+        pending = self._pending_text
+        self._pending_text = ""
+        self._close_without_flush()
+        self._reanchor_pending = True
+        try:
+            self._open()
+        except BaseException:
+            self._pending_text = pending
+            self._replay_pending = True
+            raise
+        self._pending_text = pending
+        self._replay_pending = True
+        self._replay_pending_locked()
+
+    def _replay_pending_locked(self) -> None:
+        """把保留正文写到新句柄；只清除已确认写出的前缀.
+
+        TextIO 的 `write` 返回值可精确表示本次写入的字符数；异常没有该信息时，
+        当前块可能已部分落盘，保留未确认后缀可保证重试而非静默丢失.
+        """
+        pending = self._pending_text
+        if not pending:
+            self._replay_pending = False
+            return
+        stream = self._stream
+        if stream is None:  # pragma: no cover - _open 成功时必有流
+            return
+        offset = 0
+        try:
+            while offset < len(pending):
+                written = stream.write(pending[offset:])
+                if written is None:
+                    offset = len(pending)
+                    break
+                if written <= 0:
+                    raise OSError("log stream write made no progress while replaying pending records")
+                offset += written
+        except BaseException:
+            self._pending_text = pending[offset:]
+            self._replay_pending = True
+            raise
+        self._pending_text = ""
+        self._replay_pending = False
+        self._has_written = True
+        try:
+            self._remember_pending(pending)
+        except BaseException:
+            self._pending_text = pending + self._pending_text
+            self._replay_pending = True
+            raise
+
+    def _close_without_flush(self) -> None:
+        """关闭旧流但禁止把缓冲写回旧 inode.
+
+        用于活动路径已消失的场景；先把 fd 重定向到空设备，再让 TextIOWrapper 关闭.
+        """
+        stream, self._stream = self._stream, None
+        self._encoder = None
+        self._has_written = False
+        if stream is None:
+            return
+        with contextlib.suppress(OSError, ValueError):
+            fd = stream.fileno()
+            null_fd = os.open(os.devnull, os.O_WRONLY)
+            try:
+                if null_fd != fd:
+                    os.dup2(null_fd, fd)
+            finally:
+                if null_fd != fd:
+                    os.close(null_fd)
+        stream.close()
+
+    def _payload_size(self, payload: str) -> int:
+        """按真实 TextIOWrapper 的换行翻译与增量编码状态计算字节数.
+
+        参数：`payload` 是即将写入的文本（含行分隔符）.
+        返回：编码后的字节数；BOM 只在空文件首次写入时计入.
+        原因：逐次 `payload.encode()` 会为 UTF-16/UTF-8-SIG 重复添加 BOM，
+        也会丢失 ISO-2022 等状态ful 编码的跨写入状态，导致大小轮转提前触发.
+        """
+        translated = payload.replace(LINE_TERMINATOR, os.linesep)
+        encoded = self._encoder.encode(translated)
+        if not self._encoder_started:
+            if not self._encoder_bom:
+                encoded = _strip_bom(encoded)
+            self._encoder_started = True
+        return len(encoded)
+
+    def _write_one(self, text: str, *, flush: bool, sync: bool = False) -> None:
+        """写一行；`flush` 控制文本缓冲，`sync` 表示本条是否立即 fsync.
+
+        批写路径逐条传 `sync=False`，在批末统一 flush/fsync；单条写入口才开启
+        逐条持久化，避免 `sync_each_batch=True` 在轮转批次里退化成逐条 fsync.
+        """
         self._open()
         payload = text + LINE_TERMINATOR
         size = 0
         if self.rotation is not None:
-            size = _payload_size(payload, self.encoding, self.encoding_errors)
+            size = self._payload_size(payload)
+            rollovers = self.rollover_count
             if (
                 self._size > 0
                 and time.monotonic() >= self._rotation_retry_at
                 and self.rotation.should_rollover(size=self._size + size, now=time.time())
             ):
                 self.rollover()
+            if self.rollover_count != rollovers:
+                # 新文件的 BOM/增量编码初态可能不同，必须按重开后的编码器重新计量.
+                size = self._payload_size(payload)
         stream = self._stream
         if stream is None:  # pragma: no cover
             return
         stream.write(payload)
-        if flush or self.sync_each_batch:
+        self._has_written = True
+        if flush or sync:
             stream.flush()
-        if self.sync_each_batch:
+            self._pending_text = ""
+        else:
+            self._remember_pending(payload)
+        if sync:
             # durable 语义下不能吞 fsync 失败：写线程会把本批计为失败并走兜底，
             # 否则调用方会看到“成功”但数据仍可能只在页缓存里.
             os.fsync(stream.fileno())
         if self.rotation is not None:
-            self._size += size
+            if flush or sync:
+                self._size = os.fstat(stream.fileno()).st_size
+            else:
+                self._size += size
 
     def write(self, text: str) -> None:
         """写一行最终文本.
@@ -335,7 +484,9 @@ class _PythonFileSink:
             try:
                 self._sync_with_disk_locked()
                 self._write_one(
-                    text, flush=self.flush_each or self.rotation is not None
+                    text,
+                    flush=self.flush_each or self.rotation is not None,
+                    sync=self.sync_each_batch,
                 )
             finally:
                 self._coordination_release()
@@ -395,6 +546,16 @@ class _PythonFileSink:
             return
         try:
             path_stat = self.path.stat()
+        except FileNotFoundError:
+            # 路径已消失：不能先 flush 到旧 inode，否则未刷盘记录会永久丢失.
+            self._reopen_missing_locked()
+            return
+        except (OSError, ValueError):
+            self._close()
+            self._reanchor_pending = True
+            self._open()
+            return
+        try:
             fd_stat = os.fstat(stream.fileno())
         except (OSError, ValueError):
             # 文件被删除/句柄失效：重新打开路径（目录已在 _open 中创建），
@@ -408,6 +569,15 @@ class _PythonFileSink:
             self._reanchor_pending = True
             self._open()
             return
+        if not self._has_written and self._encoder_bom and path_stat.st_size > 0:
+            # 两个 fallback sink 可能都在空文件时打开；首次真正写入前若文件已非空，
+            # 必须重开流，让 TextIOWrapper 抑制第二次 BOM.
+            self._close()
+            self._open()
+            return
+        if self._replay_pending:
+            self._replay_pending_locked()
+            return
         self._size = path_stat.st_size
 
     def _write_many_locked(self, texts: list[str]) -> None:
@@ -415,15 +585,25 @@ class _PythonFileSink:
         if not texts:
             return
         if self.rotation is not None or self.flush_each:
-            # 轮转需要逐条精确大小；批末只 flush 一次，而不是逐行 flush.
-            for text in texts:
-                self._write_one(text, flush=False)
+            # 轮转需要逐条精确大小；批末只 flush/fsync 一次，而不是逐行持久化.
+            for index, text in enumerate(texts):
+                try:
+                    self._write_one(text, flush=False)
+                except BaseException as error:
+                    raise _PartialWriteError(index, error) from error
             if self._stream is not None and (
                 self.flush_each or self.rotation is not None or self.sync_each_batch
             ):
-                self._stream.flush()
-                if self.sync_each_batch:
-                    os.fsync(self._stream.fileno())
+                try:
+                    self._stream.flush()
+                    if self.sync_each_batch:
+                        os.fsync(self._stream.fileno())
+                    if self.rotation is not None:
+                        self._size = os.fstat(self._stream.fileno()).st_size
+                except BaseException as error:
+                    # 正文已全部交给流；flush/fsync 失败不能再让上层重复整批.
+                    raise _PartialWriteError(len(texts), error) from error
+                self._pending_text = ""
             return
         self._open()
         payload = "".join(text + LINE_TERMINATOR for text in texts)
@@ -431,9 +611,13 @@ class _PythonFileSink:
         if stream is None:  # pragma: no cover
             return
         stream.write(payload)
+        self._has_written = True
         if self.sync_each_batch:
             stream.flush()
+            self._pending_text = ""
             os.fsync(stream.fileno())
+        else:
+            self._remember_pending(payload)
 
     def flush(self) -> None:
         """刷新缓冲并等待在途压缩完成."""
@@ -443,6 +627,7 @@ class _PythonFileSink:
             self._join_compression()
             if self._stream is not None:
                 self._stream.flush()
+                self._pending_text = ""
                 if self.sync_on_flush:
                     os.fsync(self._stream.fileno())
 
@@ -467,6 +652,9 @@ class _PythonFileSink:
         # 丢弃引用，下一次写入按路径重新打开自己的锁文件.
         self._coordination = None
         stream, self._stream = self._stream, None
+        self._encoder = None
+        self._pending_text = ""
+        self._has_written = False
         if stream is None:
             return
         with contextlib.suppress(OSError, ValueError):
@@ -496,8 +684,12 @@ class _PythonFileSink:
                 err,
             )
             self._rotation_retry_at = time.monotonic() + 1.0
-            self._open()
-            return
+            try:
+                self._open()
+            except OSError:
+                # 重开失败时仍上报原始 flush 错误；不能把“轮转被跳过”误报成写入成功.
+                raise err
+            raise err
         steps = rotation.archive_steps(self.path)
         if not rotation.shifts_archives():
             for source, target in steps:
@@ -652,9 +844,17 @@ class _PythonFileSink:
                 err,
             )
             return
+        # 必须先占全局名额再创建线程，否则 N 个 sink 可瞬间创建约 2N 个线程.
+        if not _COMPRESSION_SEMAPHORE.acquire(blocking=False):
+            logger.warning(
+                "global compression job limit reached (8); keeping this archive uncompressed: %s",
+                archive,
+            )
+            source_lock.release()
+            return
         thread = threading.Thread(
             target=self._compress_archive,
-            args=(archive, source_lock),
+            args=(archive, source_lock, True),
             name="tracing-log-compress",
             daemon=True,
         )
@@ -666,7 +866,7 @@ class _PythonFileSink:
                 archive,
                 err,
             )
-            self._compress_archive(archive, source_lock)
+            self._compress_archive(archive, source_lock, True)
             return
         self._compression_jobs.append(thread)
         self._compression_sources.append(archive)
@@ -679,7 +879,10 @@ class _PythonFileSink:
             job.join()
 
     def _compress_archive(
-        self, archive: Path, source_lock: _core.FileLock | None = None
+        self,
+        archive: Path,
+        source_lock: _core.FileLock | None = None,
+        owns_permit: bool = False,
     ) -> None:
         """压缩轮转归档：Rust 侧复用持锁句柄压缩并改名，放锁后删除待删源文件.
 
@@ -690,24 +893,28 @@ class _PythonFileSink:
         purge: Path | None = None
         try:
             if source_lock is not None:
-                result = self._compress_locked(archive, source_lock)
+                result = self._compress_locked(archive, source_lock, owns_permit)
                 if result is not None:
                     _target, purge = result
         finally:
             if source_lock is not None:
                 source_lock.release()
+            if owns_permit:
+                _COMPRESSION_SEMAPHORE.release()
         if purge is not None:
             with contextlib.suppress(OSError):
                 purge.unlink()
 
     def _compress_locked(
-        self, archive: Path, source_lock: _core.FileLock
+        self, archive: Path, source_lock: _core.FileLock, owns_permit: bool = False
     ) -> tuple[Path, Path] | None:
         """在持锁状态下压缩；返回 `(压缩目标, 待删源路径)`，失败返回 `None`."""
         codec = self.compression
         if codec is None or not archive.exists():
+            # permit 由 `_compress_archive` 统一释放；这里不能再释放，否则
+            # compression=None 或归档提前消失会触发 BoundedSemaphore 的重复释放.
             return None
-        if not _COMPRESSION_SEMAPHORE.acquire(blocking=False):
+        if not owns_permit and not _COMPRESSION_SEMAPHORE.acquire(blocking=False):
             logger.warning(
                 "global compression job limit reached (8); keeping this archive uncompressed: %s",
                 archive,
@@ -722,7 +929,8 @@ class _PythonFileSink:
             )
             return None
         finally:
-            _COMPRESSION_SEMAPHORE.release()
+            if not owns_permit:
+                _COMPRESSION_SEMAPHORE.release()
 
     def _cleanup_temps(self) -> None:
         """清理超过一小时的压缩临时文件与待删归档（崩溃残留）."""
@@ -732,13 +940,16 @@ class _PythonFileSink:
         self._last_temp_cleanup = now
         cutoff = time.time() - 3600
         prefix = self.path.name + "."
+        purge_prefix = "." + self.path.name + "."
         try:
             entries = list(self.path.parent.iterdir())
         except OSError:
             return
         for candidate in entries:
             is_temp = candidate.name.startswith(prefix) and candidate.name.endswith(".tmp")
-            is_purge = candidate.name.startswith(".") and candidate.name.endswith(".purging")
+            is_purge = candidate.name.startswith(purge_prefix) and candidate.name.endswith(
+                ".purging"
+            )
             if not (is_temp or is_purge):
                 continue
             try:
@@ -846,6 +1057,14 @@ class _PythonFileSink:
             errors=self.encoding_errors,
             buffering=self.buffer_size,
         )
+        self._encoder = codecs.getincrementalencoder(self.encoding)(
+            errors=self.encoding_errors
+        )
+        # 追加到非空文件时 TextIOWrapper 不会重复写 BOM；增量编码器默认会写，
+        # 首次计量时按同样规则剥掉.
+        self._encoder_bom = stat is None or stat.st_size == 0
+        self._encoder_started = False
+        self._has_written = False
         if os.name == "posix":
             with contextlib.suppress(OSError):
                 self.path.chmod(0o600)
@@ -855,15 +1074,17 @@ class _PythonFileSink:
     def _close(self) -> None:
         """flush 并关闭当前文件句柄；flush/close 错误向上抛出."""
         stream, self._stream = self._stream, None
+        self._encoder = None
         if stream is None:
             return
         try:
             stream.flush()
             if self.sync_on_flush:
-                with contextlib.suppress(OSError, ValueError):
-                    os.fsync(stream.fileno())
+                os.fsync(stream.fileno())
         finally:
             stream.close()
+            self._pending_text = ""
+            self._has_written = False
 
 
 class FileSink:
@@ -890,7 +1111,8 @@ class FileSink:
         sync_each_batch: bool = False,
     ) -> None:
         """创建文件输出目标；参数决定轮转、编码、压缩、缓冲与安全选项."""
-        self.path = Path(path)
+        # 原生与回退实现都使用构造时解析的绝对路径，避免 chdir 后文件/锁分叉.
+        self.path = Path(os.path.abspath(os.fspath(path)))
         self.rotation = rotation
         self.encoding = encoding
         self.encoding_errors = encoding_errors
@@ -919,10 +1141,16 @@ class FileSink:
         spec = _native_spec(self.rotation)
         # ANSI 着色在 Python 包装层完成；彩色文件走 Python 实现，
         # 避免原生核心绕过 write_many 导致颜色丢失.
-        if spec is not None and _core.encoding_supported(self.encoding) and not self.color:
+        if (
+            spec is not None
+            and _core.encoding_supported(self.encoding)
+            and _core.encoding_errors_supported(self.encoding_errors)
+            and not self.color
+        ):
             self._native = _core.FileSinkCore(
                 str(self.path),
                 encoding=self.encoding,
+                encoding_errors=self.encoding_errors,
                 min_level=self.min_level,
                 max_level=self.max_level,
                 flush_each=self.flush_each,
@@ -1020,7 +1248,7 @@ class FileSink:
         """
         if not block:
             return
-        texts = block.splitlines()
+        texts = block.split("\n")
         if not texts:
             return
         if self.color:
@@ -1158,16 +1386,18 @@ class ConsoleSink:
                 # 直接用数值级别着色，不再从文本正则反推.
                 payload = "".join(
                     _colorize(text, level_name) + LINE_TERMINATOR
-                    for text in block.splitlines()
+                    for text in block.split("\n")
                 )
                 self.stream.write(self._safe_text(payload))
                 self.stream.flush()
                 return
-            self.write_many(block.splitlines())
+            self.write_many(block.split("\n"))
             return
-        self.stream.write(self._safe_text(block))
-        if not block.endswith("\n"):
-            self.stream.write("\n")
+        self.stream.write(
+            self._safe_text(
+                "".join(text + LINE_TERMINATOR for text in block.split("\n"))
+            )
+        )
         self.stream.flush()
 
     def write_many(self, texts: list[str]) -> None:

@@ -18,6 +18,8 @@
 /// 队列字节预算的估算与上限校验；
 /// 供 runtime/sink 判定单条记录成本.
 mod budget;
+/// 异步写批次的连续完成前缀计算.
+mod completion;
 /// 归档压缩 codec；
 /// 由 Cargo feature 控制是否编译，未启用时返回结构化错误.
 pub mod compress;

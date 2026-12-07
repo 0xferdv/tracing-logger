@@ -6,8 +6,8 @@
 //! 1 MiB 以上才启用原生多线程
 //! - lz4：单帧（Python `lz4.frame.decompress` 只读第一帧）.
 //!
-//! 写入顺序：临时文件 -> flush -> fsync -> rename -> 删除源文件.rename 前不覆盖已有
-//! 目标（Windows 上先删除旧目标），保证失败时至少保留一份可读归档.
+//! 写入顺序：临时文件 -> flush -> fsync -> no-replace 发布 -> 删除源文件.
+//! 发布不会覆盖已有目标，失败时至少保留一份可读归档.
 //!
 //! 压缩由 [`crate::sink::FileSinkInner`] 的后台线程调用；
 //! 本模块不启动线程，也不依赖
@@ -30,8 +30,7 @@ use std::io::{BufReader, BufWriter};
 #[cfg(feature = "compression-gzip")]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// fork 之后置位：rayon 的全局线程池不会被复制到子进程，
 /// 在子进程里调用 `par_iter` 可能永久等待.置位后 gzip 改为顺序压缩.
@@ -39,6 +38,9 @@ static AFTER_FORK: AtomicBool = AtomicBool::new(false);
 
 /// 标记当前进程是 fork 出来的子进程；由 Python 侧 atfork 钩子调用.
 pub fn note_after_fork() {
+    // 先换代再清零：继承的旧槽 Drop 看到新代次时不会修改子进程的新计数.
+    COMPRESSION_GENERATION.fetch_add(1, Ordering::AcqRel);
+    ACTIVE_COMPRESSION_JOBS.store(0, Ordering::Release);
     AFTER_FORK.store(true, Ordering::Release);
 }
 
@@ -75,23 +77,48 @@ const ZSTD_LEVEL: i32 = 3;
 /// 保留明文归档（数据不丢），交给后续轮转/keep 清理.
 pub(crate) const MAX_GLOBAL_COMPRESSION_JOBS: usize = 8;
 
-/// 全进程活跃压缩任务计数；
-/// `OnceLock` 避免静态初始化顺序问题.
-static ACTIVE_COMPRESSION_JOBS: OnceLock<Mutex<usize>> = OnceLock::new();
+/// 全进程活跃压缩任务计数与槽位代次.
+///
+/// 只用原子操作：fork 可能发生在任意线程持有 Mutex 的瞬间，子进程不能阻塞在继承锁上.
+static ACTIVE_COMPRESSION_JOBS: AtomicUsize = AtomicUsize::new(0);
+static COMPRESSION_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// 同一源文件的公共压缩调用串行化；固定条带避免动态路径表无界增长.
+/// 状态字同时发布锁定位和所有者 PID，避免 fork 落在两次原子写之间.
+static COMPRESSION_STRIPES: [CompressionStripe; 64] = [const {
+    CompressionStripe {
+        state: AtomicU64::new(0),
+    }
+}; 64];
+#[cfg(any(
+    feature = "compression-gzip",
+    feature = "compression-zstd",
+    feature = "compression-lz4"
+))]
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// 一个全局压缩槽位；
-/// drop 时归还.
-/// 线程启动失败时闭包被 drop，槽位同样会释放.
-pub(crate) struct CompressionSlot;
+/// 一个全局压缩槽位；记录取得时的代次，避免 fork 后旧槽 Drop 误减新计数.
+pub(crate) struct CompressionSlot {
+    generation: u64,
+}
 
 impl Drop for CompressionSlot {
-    /// 归还槽位；
-    /// 锁中毒时直接放弃更新，压缩任务本身已经结束，计数偏差只影响
-    /// 后续任务是否被拒，不会造成更严重的不一致.
+    /// 归还当前代的槽位；原子更新失败只影响限额，不会阻塞压缩完成路径.
     fn drop(&mut self) {
-        let slots = ACTIVE_COMPRESSION_JOBS.get_or_init(|| Mutex::new(0));
-        if let Ok(mut active) = slots.lock() {
-            *active = active.saturating_sub(1);
+        let mut current = ACTIVE_COMPRESSION_JOBS.load(Ordering::Acquire);
+        loop {
+            if COMPRESSION_GENERATION.load(Ordering::Acquire) != self.generation {
+                return;
+            }
+            let next = current.saturating_sub(1);
+            match ACTIVE_COMPRESSION_JOBS.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
         }
     }
 }
@@ -99,13 +126,22 @@ impl Drop for CompressionSlot {
 /// 非阻塞申请一个全局压缩槽位；
 /// 满时返回 None，调用方保留明文归档.
 pub(crate) fn try_acquire_compression_slot() -> Option<CompressionSlot> {
-    let slots = ACTIVE_COMPRESSION_JOBS.get_or_init(|| Mutex::new(0));
-    let mut active = slots.lock().ok()?;
-    if *active >= MAX_GLOBAL_COMPRESSION_JOBS {
-        return None;
+    let generation = COMPRESSION_GENERATION.load(Ordering::Acquire);
+    let mut current = ACTIVE_COMPRESSION_JOBS.load(Ordering::Acquire);
+    loop {
+        if current >= MAX_GLOBAL_COMPRESSION_JOBS {
+            return None;
+        }
+        match ACTIVE_COMPRESSION_JOBS.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(CompressionSlot { generation }),
+            Err(actual) => current = actual,
+        }
     }
-    *active += 1;
-    Some(CompressionSlot)
 }
 
 /// 支持的归档压缩算法.
@@ -167,6 +203,9 @@ impl Compression {
     /// - 编码/fsync/rename 失败：删除临时文件，保留源文件；
     /// - rename 成功但删除源文件失败：保留压缩目标，返回错误，避免丢唯一归档.
     pub fn compress_file(self, path: &Path) -> io::Result<PathBuf> {
+        // 同一源文件的压缩与删除必须整体串行化，避免第二个调用在第一个删除源文件后
+        // 才打开路径而得到 NotFound；固定条带不随日志路径数量增长.
+        let _serial = compression_stripe(path);
         let target = self.compress_file_keep_source(path)?;
         // 压缩目标已经完整写入并 rename 成功.
         // 此刻删除源文件失败时保留目标，
@@ -191,8 +230,9 @@ impl Compression {
         ))]
         {
             let source = File::open(path)?;
-            let (temporary, target) = self.compress_to_temp(path, &source)?;
-            Self::finalize_temp(&temporary, &target)?;
+            let target = with_extension(path, self);
+            let temporary = self.compress_to_temp(path, &source)?;
+            temporary.commit()?;
             Ok(target)
         }
         #[cfg(not(any(
@@ -222,9 +262,8 @@ impl Compression {
             feature = "compression-lz4"
         ))]
         {
-            let (temporary, target) = self.compress_to_temp(path, source)?;
-            Self::finalize_temp(&temporary, &target)?;
-            Ok(target)
+            let temporary = self.compress_to_temp(path, source)?;
+            temporary.commit()
         }
         #[cfg(not(any(
             feature = "compression-gzip",
@@ -261,14 +300,14 @@ impl Compression {
         self,
         path: &Path,
         source: &File,
-    ) -> io::Result<(PathBuf, PathBuf)> {
+    ) -> io::Result<TemporaryArchive> {
         let target = with_extension(path, self);
-        let temporary = temporary_path(&target);
+        let (temporary, lock, output_file) = create_temporary(&target)?;
         let result = (|| -> io::Result<()> {
             #[cfg(feature = "compression-zstd")]
             let size = source.metadata()?.len();
             let mut input = BufReader::with_capacity(CHUNK_BYTES, source);
-            let output = BufWriter::with_capacity(CHUNK_BYTES, create_private(&temporary)?);
+            let output = BufWriter::with_capacity(CHUNK_BYTES, output_file);
             let output: BufWriter<File> = match self {
                 Self::Gzip => {
                     #[cfg(feature = "compression-gzip")]
@@ -333,10 +372,16 @@ impl Compression {
             Ok(())
         })();
         if let Err(error) = result {
+            drop(lock);
             let _ = fs::remove_file(&temporary);
             return Err(error);
         }
-        Ok((temporary, target))
+        Ok(TemporaryArchive {
+            temporary,
+            target,
+            _lock: lock,
+            committed: false,
+        })
     }
 
     /// 未编译任何 codec 时的占位实现；让文件 sink 在所有 feature 组合下都可编译.
@@ -354,7 +399,7 @@ impl Compression {
         self,
         path: &Path,
         source: &File,
-    ) -> io::Result<(PathBuf, PathBuf)> {
+    ) -> io::Result<TemporaryArchive> {
         let _ = (path, source);
         Err(unsupported_codec(self.feature_name()))
     }
@@ -362,66 +407,113 @@ impl Compression {
     /// 把已写完的临时文件提交为最终归档名.
     ///
     /// 参数：`temporary` 是已 flush + fsync 的临时文件；`target` 是最终归档名.
-    /// 错误：改名失败；已有目标的处理见下文.
+    /// 返回：目标已完整发布时为 `true`，目标已存在时为 `false`.
+    /// 错误：文件系统拒绝发布.
     /// 调用约束：调用方必须持有该日志路径的跨进程协调锁，并且仍持有源明文归档的
     /// 排他锁；这样“生成压缩目标 + 移除明文名”对轮转计划是一个原子提交，
     /// 不会出现“轮转按旧快照移位、压缩却新建了同编号归档”的覆盖.
     ///
-    /// 已有目标时的语义：正常运行中它只可能是**同一源文件上次压缩成功、
-    /// 但源文件删除失败**留下的重试——轮转在创建新的 `.N` 前必然先把 `.N.gz`
-    /// 移位到 `.N+1.gz`. Windows 先备份再替换、失败恢复；Unix 拒绝替换，
-    /// 保留明文源由调用方决定.
-    pub(crate) fn finalize_temp(temporary: &Path, target: &Path) -> io::Result<()> {
-        // rename 之前不要提前删除已有目标：写入/rename 失败时旧归档必须保留.Unix 的
-        // fs::rename 原子替换目标；
-        // Windows 在目标存在时 rename 会失败，所以先备份旧目标，
-        // rename 失败时恢复——避免“旧归档已删、新归档没生成”的空窗.
-        #[cfg(windows)]
-        {
-            let backup = if target.exists() {
-                let backup = free_side_path(target, ".bak");
-                // 备份失败则直接放弃本次压缩；
-                // 源明文仍然完整，清理临时文件.
-                if let Err(error) = fs::rename(target, &backup) {
-                    let _ = fs::remove_file(temporary);
-                    return Err(error);
-                }
-                Some(backup)
-            } else {
-                None
-            };
-            if let Err(error) = fs::rename(temporary, target) {
-                if let Some(backup) = backup.as_ref() {
-                    let _ = fs::rename(backup, target);
-                }
-                let _ = fs::remove_file(temporary);
-                return Err(error);
-            }
-            if let Some(backup) = backup {
-                let _ = fs::remove_file(backup);
-            }
+    /// 已有目标时始终拒绝；不备份、不覆盖，源明文由调用方保留.
+    pub(crate) fn finalize_temp(temporary: &Path, target: &Path) -> io::Result<bool> {
+        rename_noreplace(temporary, target)
+    }
+}
+
+/// 原子发布文件且绝不覆盖目标.
+///
+/// 参数：`source` 是同目录临时文件；`target` 是最终路径.
+/// 返回：目标已完整发布时为 `true`，目标已存在时为 `false`.
+/// 错误：文件系统拒绝操作.
+/// 原因：Unix 用 `link + unlink` 获得 no-replace 语义，避免 `renameat2` 在旧内核/
+/// 网络文件系统上不可用；Windows 原生 `rename` 已拒绝覆盖.
+#[cfg(unix)]
+pub(crate) fn rename_noreplace(source: &Path, target: &Path) -> io::Result<bool> {
+    match fs::hard_link(source, target) {
+        Ok(()) => {
+            // 目标已经完整可见，提交必须视为成功；否则 Drop 会删除临时名，
+            // 调用方也可能因错误继续删除明文源，留下“报错但源已消失”的状态.
+            // 清理失败只留下可由租约扫描回收的临时副本，不能回滚唯一新归档.
+            let _ = fs::remove_file(source);
+            Ok(true)
         }
-        #[cfg(not(windows))]
-        {
-            // Unix 的 rename 会原子替换已存在的目标；
-            // 先检查，避免同名归档被静默覆盖
-            // （时钟回拨、手工放置文件、无实例锁的多进程都可能产生同名归档）.
-            if target.exists() {
-                let _ = fs::remove_file(temporary);
-                return Err(io::Error::new(
-                    ErrorKind::AlreadyExists,
-                    format!(
-                        "compression target already exists; keeping the plaintext archive: {}",
-                        target.display()
-                    ),
-                ));
-            }
-            if let Err(error) = fs::rename(temporary, target) {
-                let _ = fs::remove_file(temporary);
-                return Err(error);
-            }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Windows 用不带 `MOVEFILE_REPLACE_EXISTING` 的 `MoveFileExW` 获得 no-replace 语义.
+/// `std::fs::rename` 在 Windows 会替换目标，不能用于归档提交.
+#[cfg(windows)]
+pub(crate) fn rename_noreplace(source: &Path, target: &Path) -> io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    /// 把路径转换成以 NUL 结尾的 UTF-16；Windows API 不接受无终止符切片.
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    let source = wide(source);
+    let target = wide(target);
+    // SAFETY: 两个缓冲区在调用期间保持存活且以 NUL 结尾；flags=0 不请求替换目标.
+    let moved = unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) };
+    if moved != 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(code) if code == ERROR_ALREADY_EXISTS as i32 || code == ERROR_FILE_EXISTS as i32 => {
+            Ok(false)
         }
-        Ok(())
+        _ => Err(error),
+    }
+}
+
+/// 已写完但尚未提交的归档；持有临时文件租约，Drop 清理未提交文件.
+pub(crate) struct TemporaryArchive {
+    temporary: PathBuf,
+    target: PathBuf,
+    _lock: crate::file_lock::SharedFileLock,
+    committed: bool,
+}
+
+impl TemporaryArchive {
+    /// 返回临时文件路径.
+    pub fn path(&self) -> &Path {
+        &self.temporary
+    }
+
+    /// 返回最终归档路径.
+    pub fn target(&self) -> &Path {
+        &self.target
+    }
+
+    /// 原子提交临时文件；已有目标时拒绝覆盖.
+    ///
+    /// 参数：无；提交后消费对象并释放租约.
+    /// 返回：提交成功时为最终归档路径.
+    /// 错误：目标已存在或改名失败；临时文件由 Drop 清理.
+    pub fn commit(mut self) -> io::Result<PathBuf> {
+        if Compression::finalize_temp(self.path(), self.target())? {
+            self.committed = true;
+            Ok(self.target.clone())
+        } else {
+            Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "compression target already exists",
+            ))
+        }
+    }
+}
+
+impl Drop for TemporaryArchive {
+    /// 未提交时删除临时文件；提交成功后不再触碰最终归档.
+    fn drop(&mut self) {
+        if !self.committed {
+            self._lock.release();
+            let _ = fs::remove_file(&self.temporary);
+        }
     }
 }
 
@@ -442,20 +534,74 @@ fn unsupported_codec(feature: &str) -> io::Error {
     )
 }
 
-/// 压缩临时文件路径：在最终归档名后追加 `.tmp`.
+/// 压缩临时文件路径：最终归档名后追加 PID、代次与序号，避免并发任务共享命名.
 ///
 /// 参数：`target` 是最终归档路径.
-/// 返回值：同目录下的临时路径.
-/// 原因：与目标同目录才能保证 rename 不跨文件系统，且崩溃残留可被 stale 清理识别.
+/// 返回值：同目录下的唯一临时路径.
+/// 原因：唯一名让清理只能删除自己的文件，不再依赖“年龄足够大”推断任务已死.
 #[cfg(any(
     feature = "compression-gzip",
     feature = "compression-zstd",
     feature = "compression-lz4"
 ))]
 fn temporary_path(target: &Path) -> PathBuf {
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let mut name = target.as_os_str().to_os_string();
-    name.push(".tmp");
+    name.push(format!(".{}.{sequence}.tmp", std::process::id()));
     PathBuf::from(name)
+}
+
+/// 创建唯一临时文件并持有可探测的跨进程租约.
+///
+/// 参数：`target` 是最终归档路径.
+/// 返回：临时文件路径与其排他锁.
+/// 错误：创建或加锁失败；失败时删除刚创建的临时文件.
+/// 原因：清理线程通过 `try_acquire` 判断任务是否仍存活，不再按 mtime 删除活跃文件.
+#[cfg(any(
+    feature = "compression-gzip",
+    feature = "compression-zstd",
+    feature = "compression-lz4"
+))]
+fn create_temporary(
+    target: &Path,
+) -> io::Result<(PathBuf, crate::file_lock::SharedFileLock, File)> {
+    for _ in 0..128 {
+        let temporary = temporary_path(target);
+        match create_private(&temporary) {
+            Ok(file) => {
+                let lock = match crate::file_lock::SharedFileLock::from_file(&file) {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        drop(file);
+                        let _ = fs::remove_file(&temporary);
+                        return Err(error);
+                    }
+                };
+                let acquired = match lock.try_acquire() {
+                    Ok(acquired) => acquired,
+                    Err(error) => {
+                        drop(lock);
+                        drop(file);
+                        let _ = fs::remove_file(&temporary);
+                        return Err(error);
+                    }
+                };
+                if !acquired {
+                    drop(lock);
+                    drop(file);
+                    let _ = fs::remove_file(&temporary);
+                    continue;
+                }
+                return Ok((temporary, lock, file));
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        "could not allocate a unique compression temporary file",
+    ))
 }
 
 /// 以 0600 创建压缩临时文件.
@@ -479,52 +625,27 @@ fn create_private(path: &Path) -> io::Result<File> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let file = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             // 临时文件名可预测，禁止跟随被预置的符号链接去截断任意目标.
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
         // 旧 .tmp 可能由其他版本/进程创建；
         // 权限失败时宁可中止压缩，也不落一份可读归档.
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
         Ok(file)
     }
     #[cfg(not(unix))]
     {
         fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(path)
     }
-}
-
-/// Windows 上为覆盖已有归档找一个不冲突的备份名.
-///
-/// 参数：`target` 是最终归档路径；
-/// `tag` 是备份后缀标签.
-/// 返回值：目录中尚不存在的 `<target><tag>[.<n>]` 路径.
-/// 原因：Windows 的 `rename` 不能原子覆盖已存在文件，只能先把旧目标挪走；
-/// 备份名必须唯一，否则并发压缩或多个进程会互相覆盖备份.
-#[cfg(windows)]
-fn free_side_path(target: &Path, tag: &str) -> PathBuf {
-    let build = |suffix: &str| {
-        let mut name = target.as_os_str().to_os_string();
-        name.push(suffix);
-        PathBuf::from(name)
-    };
-    for index in 0..1000 {
-        let candidate = if index == 0 {
-            build(tag)
-        } else {
-            build(&format!("{tag}.{index}"))
-        };
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    build(tag)
 }
 
 /// 把输入编码为多个连续 gzip member.
@@ -615,6 +736,56 @@ fn read_filled(input: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     Ok(total)
 }
 
+const COMPRESSION_LOCKED: u64 = 1 << 63;
+
+struct CompressionStripe {
+    state: AtomicU64,
+}
+
+struct CompressionStripeGuard(&'static CompressionStripe);
+
+impl Drop for CompressionStripeGuard {
+    fn drop(&mut self) {
+        self.0.state.store(0, Ordering::Release);
+    }
+}
+
+/// 返回同一压缩目标的串行化守卫.
+///
+/// 参数：`path` 是源归档路径.
+/// 返回：固定 64 条带之一的守卫.
+/// 原因：公共 `compress_file` 会删除源文件，必须防止同源并发调用观察到半完成状态；
+/// 条带不用阻塞 Mutex，子进程可回收 fork 时继承的所有权.
+fn compression_stripe(path: &Path) -> CompressionStripeGuard {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    let stripe = &COMPRESSION_STRIPES[hasher.finish() as usize % COMPRESSION_STRIPES.len()];
+    let pid = u64::from(std::process::id());
+    let owned = COMPRESSION_LOCKED | pid;
+    loop {
+        match stripe
+            .state
+            .compare_exchange_weak(0, owned, Ordering::Acquire, Ordering::Relaxed)
+        {
+            Ok(_) => return CompressionStripeGuard(stripe),
+            Err(current) => {
+                let owner = current & !COMPRESSION_LOCKED;
+                if current & COMPRESSION_LOCKED != 0 && owner != 0 && owner != pid {
+                    // fork 后原所有者线程已不存在；旧锁不能继续阻塞子进程.
+                    let _ = stripe.state.compare_exchange_weak(
+                        current,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+            }
+        }
+        std::thread::yield_now();
+    }
+}
+
 /// 在完整文件名后追加压缩后缀：`app.log.1` -> `app.log.1.zst`.
 pub fn with_extension(path: &Path, codec: Compression) -> PathBuf {
     let mut name = path
@@ -640,23 +811,44 @@ pub fn has_suffix(name: &str) -> bool {
     strip_suffix(name).1.is_some()
 }
 
-#[cfg(all(test, unix))]
+// Miri 隔离模式不提供宿主文件系统，压缩文件用例留在普通测试中.
+#[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
 
     #[test]
+    fn rename_noreplace_rejects_existing_target_on_all_platforms() {
+        let dir =
+            std::env::temp_dir().join(format!("tracing-rename-noreplace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("test operation failed");
+        let source = dir.join("source");
+        let target = dir.join("target");
+        fs::write(&source, b"new").expect("test operation failed");
+        fs::write(&target, b"old").expect("test operation failed");
+        assert!(!rename_noreplace(&source, &target).expect("test operation failed"));
+        assert_eq!(fs::read(&target).expect("test operation failed"), b"old");
+        assert_eq!(fs::read(&source).expect("test operation failed"), b"new");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "compression-gzip")]
+    #[test]
     fn existing_compressed_target_is_not_overwritten() {
         let dir = std::env::temp_dir().join(format!("tracing-compress-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir).expect("test operation failed");
         let source = dir.join("app.log.1");
-        fs::write(&source, b"new archive").unwrap();
+        fs::write(&source, b"new archive").expect("test operation failed");
         let target = with_extension(&source, Compression::Gzip);
-        fs::write(&target, b"old archive").unwrap();
+        fs::write(&target, b"old archive").expect("test operation failed");
 
         let result = Compression::Gzip.compress_file(&source);
         assert!(result.is_err(), "must not overwrite an existing archive");
-        assert_eq!(fs::read(&target).unwrap(), b"old archive");
+        assert_eq!(
+            fs::read(&target).expect("test operation failed"),
+            b"old archive"
+        );
         assert!(
             source.exists(),
             "the plaintext archive must be kept on failure"
