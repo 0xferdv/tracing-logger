@@ -79,7 +79,7 @@ The package is published on [PyPI](https://pypi.org/project/tracing-logger/):
 pip install tracing-logger
 
 # Pinned version
-pip install tracing-logger==0.1.2
+pip install tracing-logger==0.1.3
 ```
 
 `pip` selects the wheel for your platform: Windows x64, Linux x86_64, or Linux aarch64
@@ -87,21 +87,21 @@ pip install tracing-logger==0.1.2
 
 ```python
 import tracing_logger
-print(tracing_logger.__version__)  # 0.1.2
+print(tracing_logger.__version__)  # 0.1.3
 ```
 
 Offline or pinned installs can use the wheels attached to
-[GitHub Releases](https://github.com/0xferdv/tracing-logger/releases/tag/v0.1.2):
+[GitHub Releases](https://github.com/0xferdv/tracing-logger/releases/tag/v0.1.3):
 
 ```bash
 # Windows x64
-pip install tracing_logger-0.1.2-cp312-abi3-win_amd64.whl
+pip install tracing_logger-0.1.3-cp312-abi3-win_amd64.whl
 
 # Linux x86_64
-pip install tracing_logger-0.1.2-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+pip install tracing_logger-0.1.3-cp312-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
 
 # Linux aarch64
-pip install tracing_logger-0.1.2-cp312-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl
+pip install tracing_logger-0.1.3-cp312-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl
 ```
 
 ### Minimal example
